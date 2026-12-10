@@ -1,0 +1,55 @@
+# waggle
+
+Agent runs as BEAM processes, for Gleam. Each run folds its events into state
+with a pure `apply` function, keeps every event in a log, and comes back to the
+same state after a crash by replaying that log. Slow model calls run in their
+own processes, so a run keeps answering while they're in flight.
+
+It covers the same ground as LangGraph's runtime, using what the BEAM already
+has (processes, monitors, supervisors) instead of a framework.
+
+| LangGraph | waggle | Test |
+|---|---|---|
+| State and reducers | `init(id)` and `apply(state, event) -> state` | `replay_is_deterministic_test` |
+| Threads (`thread_id`) | `waggle/hive`: one run per id, started on demand, stopped when idle | `one_run_per_id_test`, `idle_run_stops_and_wakes_with_its_state_test` |
+| Durable execution | Runs live under an OTP supervisor; a crashed run restarts alone and replays | `crashed_run_restarts_alone_test`, `a_thousand_runs_and_a_hundred_kills_test` |
+| Checkpointers | `waggle/disk`: every event in an append-only file, synced on write | `file_log_survives_a_killed_run_test`, `disk_hive_survives_the_hive_stopping_test` |
+| Time travel, forking | `state_at`, `history`, `fork` | `state_at_and_history_test`, `fork_from_a_past_step_test` |
+| Streaming | `subscribe`: each event and the state after it | `subscribe_sees_each_step_test` |
+| `Send` (map-reduce) | `gather`: every branch in its own process; a crash becomes an event | `gather_appends_every_branch_test` |
+| Interrupts | A person's decision is an `append`, any time, even mid-call | `person_can_decide_mid_step_test` |
+| (none) | `race`: first accepted answer wins, the rest are killed | `race_keeps_first_accepted_test` |
+| Graph builder | Not built: routing is a plain function you write | |
+| Kafka / Postgres logs | Not built yet: a log is just `read` and `write` | |
+
+## Example
+
+```gleam
+import waggle
+import waggle/disk
+import waggle/hive
+
+// The state, and how one event changes it. Must be pure: replay depends on it.
+fn apply(total: Int, event: Int) -> Int {
+  total + event
+}
+
+pub fn main() {
+  // One log file per id, under ./runs
+  let assert Ok(bees) = hive.new(disk.logs("runs"), fn(_id) { 0 }, apply) |> hive.start
+
+  // Wakes (or starts) the run for this id, and appends to it
+  let assert Ok(Nil) = hive.append(bees, "match-42", 5)
+
+  // Slow work in its own process; its answer is appended when it lands
+  let assert Ok(run) = hive.wake(bees, "match-42")
+  waggle.background(run, fn() { 10 })
+}
+```
+
+## Development
+
+```sh
+gleam test
+gleam format --check src test
+```
