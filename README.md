@@ -1,5 +1,12 @@
 # waggle
 
+[![Package Version](https://img.shields.io/hexpm/v/waggle)](https://hex.pm/packages/waggle)
+[![Hex Docs](https://img.shields.io/badge/hex-docs-ffaff3)](https://hexdocs.pm/waggle/)
+
+```sh
+gleam add waggle
+```
+
 Agent runs as BEAM processes, for Gleam. Each run folds its events into state
 with a pure `apply` function, keeps every event in a log, and comes back to the
 same state after a crash by replaying that log. Slow model calls run in their
@@ -19,8 +26,9 @@ has (processes, monitors, supervisors) instead of a framework.
 | `Send` (map-reduce) | `gather`: every branch in its own process; a crash becomes an event | `gather_appends_every_branch_test` |
 | Interrupts | A person's decision is an `append`, any time, even mid-call | `person_can_decide_mid_step_test` |
 | (none) | `race`: first accepted answer wins, the rest are killed | `race_keeps_first_accepted_test` |
-| Graph builder | Not built: routing is a plain function you write | |
-| Kafka / Postgres logs | Not built yet: a log is just `read` and `write` | |
+
+Not built: a graph builder (routing is a function you write) and Postgres or
+Kafka logs.
 
 ## Example
 
@@ -46,6 +54,12 @@ pub fn main() {
   waggle.background(run, fn() { 10 })
 }
 ```
+
+## Guides
+
+- [Getting started](https://hexdocs.pm/waggle/getting-started.html): one run, built up step by step
+- [Rules for apply](https://hexdocs.pm/waggle/rules-for-apply.html): what `apply` may and may not do
+- [Coming from LangGraph](https://hexdocs.pm/waggle/coming-from-langgraph.html): each LangGraph feature and its waggle version
 
 ## Development
 

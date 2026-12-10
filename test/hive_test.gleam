@@ -23,8 +23,8 @@ pub fn one_run_per_id_test() {
   let assert Ok(again) = hive.wake(bees, "a")
   let assert Ok(b) = hive.wake(bees, "b")
 
-  assert a.pid == again.pid
-  assert a.pid != b.pid
+  assert waggle.pid(a) == waggle.pid(again)
+  assert waggle.pid(a) != waggle.pid(b)
   assert hive.awake(bees) == 2
 }
 
@@ -40,7 +40,7 @@ pub fn idle_run_stops_and_wakes_with_its_state_test() {
   assert hive.awake(bees) == 0
 
   let assert Ok(woken) = hive.wake(bees, "a")
-  assert woken.pid != run.pid
+  assert waggle.pid(woken) != waggle.pid(run)
   assert waggle.snapshot(woken) == 5
 }
 
@@ -55,13 +55,13 @@ pub fn crashed_run_restarts_alone_test() {
   let assert Ok(b) = hive.wake(bees, "b")
   let _ = waggle.snapshot(a)
 
-  process.kill(a.pid)
+  process.kill(waggle.pid(a))
 
   let assert Ok(restarted) = hive.wake(bees, "a")
-  assert restarted.pid != a.pid
+  assert waggle.pid(restarted) != waggle.pid(a)
   assert waggle.snapshot(restarted) == 5
   let assert Ok(still_b) = hive.wake(bees, "b")
-  assert still_b.pid == b.pid
+  assert waggle.pid(still_b) == waggle.pid(b)
 }
 
 // A thousand runs at once, a hundred of them killed mid-flight: every run
@@ -81,7 +81,7 @@ pub fn a_thousand_runs_and_a_hundred_kills_test() {
   |> list.each(fn(id) {
     let assert Ok(run) = hive.wake(bees, id)
     let _ = waggle.snapshot(run)
-    process.kill(run.pid)
+    process.kill(waggle.pid(run))
   })
   list.each(ids, fn(id) {
     let assert Ok(Nil) = hive.append(bees, id, 4)

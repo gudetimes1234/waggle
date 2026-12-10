@@ -12,6 +12,15 @@ import waggle.{type Log, Log}
 /// A log in the file at `path`. The file and its folder are made on the first
 /// write. Only one run should write to a file at a time; `waggle/hive`
 /// guarantees that for its runs.
+///
+/// Each write is synced to disk before `append` moves on to `apply`, so an
+/// event in the state is an event in the file. A write cut short by the
+/// machine stopping is skipped when the file is read back. A failed write
+/// crashes the run, and its supervisor, if it has one, starts it again.
+///
+/// ```gleam
+/// let assert Ok(run) = waggle.start(disk.log("runs/r_2.log"), 0, apply)
+/// ```
 pub fn log(path: String) -> Log(event) {
   Log(read: fn() { read_frames(path) }, write: fn(event) {
     append_frame(path, event)
@@ -20,6 +29,10 @@ pub fn log(path: String) -> Log(event) {
 
 /// One file per id in `dir`, for `waggle/hive`. The file name is the id in
 /// URL-safe base64, so any string works as an id, at:// URIs included.
+///
+/// ```gleam
+/// hive.new(disk.logs("runs"), fn(_id) { 0 }, apply)
+/// ```
 pub fn logs(dir: String) -> fn(String) -> Log(event) {
   fn(id) {
     log(dir <> "/" <> bit_array.base64_url_encode(<<id:utf8>>, False) <> ".log")

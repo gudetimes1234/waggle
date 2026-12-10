@@ -1,13 +1,43 @@
-//// Runs as BEAM processes: each run folds its event log into state, survives
-//// a crash by replaying that log, answers questions while slow work is in
-//// flight, and can race or gather several model calls in their own processes.
+//// Agent runs as BEAM processes.
 ////
-//// A log is two functions, `read` and `write`. The run is the only process
-//// that writes to its log. A run can die and be started again against the
-//// same log, and the state comes back by replaying the events.
+//// A run is a process that holds some state. The state changes only through
+//// events, which a pure function folds in one at a time:
+//// `apply(state, event) -> state`. Every event also goes to the run's log, so
+//// a run that dies can be started again and replay the log back to the same
+//// state.
 ////
-//// `waggle/disk` keeps a log in a file, and `waggle/hive` runs one run per id
-//// under a supervisor, starting each on demand and stopping it when idle.
+//// Slow work, such as a model call, runs in its own process with
+//// `background`, `race` or `gather`, and its answer comes back as an event.
+//// The run keeps answering `snapshot` meanwhile, and replaying never calls the
+//// model again, because its answer is already in the log.
+////
+//// ## Quick start
+////
+//// ```gleam
+//// import waggle
+////
+//// // The state is a total, and each event adds to it. `apply` must be pure:
+//// // no clock, no randomness, no I/O.
+//// fn apply(total: Int, event: Int) -> Int {
+////   total + event
+//// }
+////
+//// pub fn main() {
+////   let assert Ok(log) = waggle.start_log()
+////   let assert Ok(run) = waggle.start(log, 0, apply)
+////
+////   waggle.append(run, 2)
+////   waggle.background(run, fn() { 3 })  // runs in its own process
+////
+////   waggle.snapshot(run)  // 2 now, 5 once the background work lands
+//// }
+//// ```
+////
+//// - `waggle/hive` keeps one run per id under a supervisor, starts each run
+////   on demand and stops it when idle.
+//// - `waggle/disk` keeps logs in files.
+//// - The guides cover the rest: getting started, rules for `apply`, and how
+////   waggle lines up with LangGraph.
 
 import gleam/dict.{type Dict}
 import gleam/erlang/process.{type Pid, type Subject}
@@ -21,6 +51,10 @@ import gleam/string
 
 /// Where a run's events are kept. `read` returns every event, oldest first.
 /// `write` adds one at the end.
+///
+/// Any pair of functions works, so a log can live anywhere: in memory
+/// (`start_log`), in a file (`waggle/disk`), or in a database or a stream you
+/// write yourself. A run is the only writer to its log.
 pub type Log(event) {
   Log(read: fn() -> List(event), write: fn(event) -> Nil)
 }
@@ -32,6 +66,13 @@ type LogMsg(key, event) {
 
 /// A log kept in memory, by a process of its own, so it outlives any run
 /// that crashes. Gone when the program stops: use `waggle/disk` to keep it.
+///
+/// The log's process is linked to the caller.
+///
+/// ```gleam
+/// let assert Ok(log) = waggle.start_log()
+/// let assert Ok(run) = waggle.start(log, 0, apply)
+/// ```
 pub fn start_log() -> Result(Log(event), actor.StartError) {
   use logs <- result.map(start_logs())
   logs(Nil)
@@ -39,6 +80,11 @@ pub fn start_log() -> Result(Log(event), actor.StartError) {
 
 /// Many in-memory logs, one per key, kept by one process. Give it to
 /// `waggle/hive` so each id gets its own log.
+///
+/// ```gleam
+/// let assert Ok(logs) = waggle.start_logs()
+/// let assert Ok(bees) = hive.new(logs, fn(_id) { 0 }, apply) |> hive.start
+/// ```
 pub fn start_logs() -> Result(fn(key) -> Log(event), actor.StartError) {
   use started <- result.map(
     actor.new(dict.new())
@@ -75,7 +121,14 @@ fn logs_loop(
 
 // ---------------------------------------------------------------- time travel
 
-/// The state after the first `n` events, without starting a run.
+/// The state after the first `n` events, without starting a run. The same
+/// idea as LangGraph's state history, worked out from the events.
+///
+/// ```gleam
+/// // The log holds 2, 3 and 7.
+/// waggle.state_at(log, 0, apply, 2)
+/// // -> 5
+/// ```
 pub fn state_at(
   log: Log(event),
   init: state,
@@ -87,6 +140,12 @@ pub fn state_at(
 
 /// The state before any event, then after each one: item `n` is
 /// `state_at(log, init, apply, n)`.
+///
+/// ```gleam
+/// // The log holds 2, 3 and 7.
+/// waggle.history(log, 0, apply)
+/// // -> [0, 2, 5, 12]
+/// ```
 pub fn history(
   log: Log(event),
   init: state,
@@ -96,24 +155,45 @@ pub fn history(
 }
 
 /// Copy the first `n` events of `from` into `to`. A run started on `to` picks
-/// up from step `n`, and whatever it does next leaves `from` alone.
+/// up from step `n`, and whatever it does next leaves `from` alone. Use it to
+/// try a different answer at a past step.
+///
+/// ```gleam
+/// let assert Ok(other) = waggle.start_log()
+/// waggle.fork(log, 2, other)
+/// let assert Ok(retry) = waggle.start(other, 0, apply)
+/// ```
 pub fn fork(from: Log(event), n: Int, to: Log(event)) -> Nil {
   from.read() |> list.take(n) |> list.each(to.write)
 }
 
 // ---------------------------------------------------------------- the run
 
-/// A handle to a running fold.
-pub type Run(state, event) {
+/// A handle to a running run. Pass it to `append`, `snapshot` and the rest.
+pub opaque type Run(state, event) {
   Run(subject: Subject(RunMsg(state, event)), pid: Pid)
 }
 
+/// The run's process id: to monitor it, link to it, or kill it in a test.
+pub fn pid(run: Run(state, event)) -> Pid {
+  run.pid
+}
+
+/// Ask the run for its state, replying to `reply`. `waggle/hive` uses this to
+/// wait on either the answer or the run going down.
+@internal
+pub fn ask_snapshot(run: Run(state, event), reply: Subject(state)) -> Nil {
+  process.send(run.subject, Snapshot(reply))
+}
+
 /// One step, as a subscriber sees it: the event and the state after it.
+/// See `subscribe`.
 pub type Step(state, event) {
   Step(event: event, state: state)
 }
 
 /// Messages the run process understands.
+@internal
 pub type RunMsg(state, event) {
   Append(event)
   Snapshot(reply: Subject(state))
@@ -139,6 +219,22 @@ type RunState(state, event) {
 /// Start a run, linked to the caller. It replays the whole log through
 /// `apply` before it takes new events, so starting a run again after a crash
 /// restores its state.
+///
+/// The replay happens inside the new process and has 10 seconds to finish.
+/// To have runs restarted for you, use `waggle/hive`.
+///
+/// The run is linked to the caller: if one crashes, so does the other. Start
+/// runs inside your own supervisor, or use `waggle/hive`, which does that.
+///
+/// ```gleam
+/// let assert Ok(run) = waggle.start(log, 0, apply)
+/// waggle.append(run, 2)
+///
+/// // Another run on the same log comes back to the same state.
+/// let assert Ok(again) = waggle.start(log, 0, apply)
+/// waggle.snapshot(again)
+/// // -> 2
+/// ```
 pub fn start(
   log: Log(event),
   init: state,
@@ -234,31 +330,62 @@ fn handle(
   }
 }
 
-/// Add an event. The run writes it to the log and folds it into state.
+/// Add an event. The run writes it to the log, then folds it into state.
+/// Returns straight away; a `snapshot` after it sees the event, because
+/// messages from one process arrive in order.
+///
+/// ```gleam
+/// waggle.append(run, 2)
+/// waggle.snapshot(run)
+/// // -> 2
+/// ```
 pub fn append(run: Run(state, event), event: event) -> Nil {
   process.send(run.subject, Append(event))
 }
 
 /// Read the current state. The run keeps answering while work is in flight.
+/// Panics if the run doesn't answer within 1 second.
 pub fn snapshot(run: Run(state, event)) -> state {
   process.call(run.subject, 1000, Snapshot)
 }
 
 /// Get every step from now on: the event and the state after it, in order.
-/// Call it from the process that will receive them.
+/// Call it from the process that will receive them. This is waggle's version
+/// of LangGraph's streaming. Steps before the call aren't sent, and a run that
+/// restarts forgets its subscribers.
+///
+/// ```gleam
+/// let steps = waggle.subscribe(run)
+/// waggle.append(run, 2)
+/// process.receive(steps, 1000)
+/// // -> Ok(Step(event: 2, state: 2))
+/// ```
 pub fn subscribe(run: Run(state, event)) -> Subject(Step(state, event)) {
   let steps = process.new_subject()
   process.send(run.subject, Subscribe(steps))
   steps
 }
 
-/// Kill every background process this run started and has not finished.
+/// Kill every background process this run started and has not finished:
+/// `background` work, `race` candidates and `gather` branches. Their results
+/// are never appended.
 pub fn cancel(run: Run(state, event)) -> Nil {
   process.send(run.subject, CancelAll)
 }
 
 /// Run slow work in its own process. The run keeps answering snapshots
-/// meanwhile. When the work finishes, its result is appended.
+/// meanwhile. When the work finishes, its result is appended. If the work
+/// crashes, only its own process dies and nothing is appended.
+///
+/// Put a model call here, never in `apply`: its answer becomes an event, so
+/// a replay reads the answer from the log instead of asking again.
+///
+/// ```gleam
+/// waggle.background(run, fn() {
+///   let answer = ask_the_model(question)
+///   ModelAnswered(id: question.id, answer:)
+/// })
+/// ```
 pub fn background(run: Run(state, event), work: fn() -> event) -> Pid {
   let pid = process.spawn_unlinked(fn() { append(run, work()) })
   process.send(run.subject, Track(pid))
@@ -267,7 +394,18 @@ pub fn background(run: Run(state, event), work: fn() -> event) -> Pid {
 
 /// Start every candidate at once. The first result that `accept` allows is
 /// appended, and the remaining candidates are killed. If none is accepted,
-/// nothing is appended.
+/// nothing is appended, so record that yourself if it matters.
+///
+/// Each candidate has 60 seconds to answer.
+///
+/// ```gleam
+/// // Ask a small model and a big one; keep whichever is sure first.
+/// waggle.race(
+///   run,
+///   [fn() { ask_small(question) }, fn() { ask_big(question) }],
+///   fn(answer) { answer.p >=. 0.8 },
+/// )
+/// ```
 pub fn race(
   run: Run(state, event),
   candidates: List(fn() -> event),
@@ -313,6 +451,18 @@ fn wait_for_winner(
 /// that crashes appends `failed(reason)` instead, so one bad branch never
 /// leaves the run waiting. When every branch is in, `done` is appended.
 /// Branches killed by `cancel` append nothing, and neither does `done`.
+///
+/// This is the map-reduce shape LangGraph builds with `Send`: `apply` sees
+/// each result, then `done`, and can combine them there.
+///
+/// ```gleam
+/// waggle.gather(
+///   run,
+///   list.map(documents, fn(doc) { fn() { Summarised(summarise(doc)) } }),
+///   fn(reason) { SummaryFailed(reason) },
+///   AllSummarised,
+/// )
+/// ```
 pub fn gather(
   run: Run(state, event),
   branches: List(fn() -> event),

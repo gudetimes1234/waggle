@@ -1,11 +1,36 @@
 //// Many runs, one per id, the way LangGraph keeps one thread per
-//// `thread_id`. A run starts the first time its id is woken, replays its
-//// log, and stops by itself after a while with nothing to do, so an id that
-//// is asleep costs no process and no memory.
+//// `thread_id`.
 ////
-//// Runs live under an OTP supervisor. A run that crashes is started again on
-//// its own and replays its log back to the same state. The other runs never
-//// notice.
+//// - **On demand.** A run starts the first time its id is woken, and replays
+////   its log. An id that is asleep costs no process and no memory.
+//// - **Idle stop.** A run stops by itself after a while with no messages and
+////   no work in flight (60 seconds unless you set `idle_after`). The next
+////   event for its id starts it again.
+//// - **Supervised.** Runs live under an OTP supervisor. A run that crashes is
+////   started again on its own and replays its log back to the same state.
+////   The other runs keep going. Callers that wake a run while it restarts
+////   wait for the new one.
+//// - **One run per id.** The hive starts at most one run for an id, so one
+////   process writes to each log.
+////
+//// ```gleam
+//// import waggle
+//// import waggle/disk
+//// import waggle/hive
+////
+//// pub fn main() {
+////   // One log file per id under ./runs.
+////   let assert Ok(bees) =
+////     hive.new(disk.logs("runs"), fn(_id) { 0 }, apply)
+////     |> hive.idle_after(30_000)
+////     |> hive.start
+////
+////   let assert Ok(Nil) = hive.append(bees, "match-42", 5)
+////   let assert Ok(run) = hive.wake(bees, "match-42")
+////   waggle.snapshot(run)
+////   // -> 5, also after a crash or a restart of the program
+//// }
+//// ```
 
 import gleam/dict.{type Dict}
 import gleam/erlang/process.{type Monitor, type Subject}
@@ -31,6 +56,12 @@ pub opaque type Config(id, state, event) {
 /// A hive whose runs read their logs from `logs`, start from `init(id)` and
 /// fold events with `apply`. Runs stop after 60 s idle. The supervisor gives up
 /// after 100 restarts in 5 s, across all runs.
+///
+/// `logs` is `waggle.start_logs()` for memory or `disk.logs(dir)` for files.
+///
+/// ```gleam
+/// hive.new(disk.logs("runs"), match.init, match.apply)
+/// ```
 pub fn new(
   logs: fn(id) -> Log(event),
   init: fn(id) -> state,
@@ -48,7 +79,8 @@ pub fn idle_after(
 }
 
 /// How many restarts, across all runs, the supervisor allows within `period`
-/// seconds before it gives up and stops the hive.
+/// seconds before it gives up and stops the hive. Stopping the hive stops
+/// every run in it, and the process that started the hive with it.
 pub fn restart_tolerance(
   config: Config(id, state, event),
   intensity intensity: Int,
@@ -87,7 +119,8 @@ type Registry(id, state, event) {
   )
 }
 
-/// Start the hive, linked to the caller.
+/// Start the hive: a registry of runs and the supervisor they run under, both
+/// linked to the caller.
 pub fn start(
   config: Config(id, state, event),
 ) -> Result(Hive(id, state, event), actor.StartError) {
@@ -133,6 +166,13 @@ pub fn start(
 /// The run for `id`: the one already awake, or a new one that has replayed
 /// the id's log. A run woken here won't stop for idleness for at least the
 /// hive's idle time.
+///
+/// Waits up to 10 seconds (a long log takes a while to replay), then panics.
+///
+/// ```gleam
+/// let assert Ok(run) = hive.wake(bees, "match-42")
+/// waggle.background(run, fn() { ask_the_model("match-42") })
+/// ```
 pub fn wake(
   hive: Hive(id, state, event),
   id: id,
@@ -141,6 +181,10 @@ pub fn wake(
 }
 
 /// Wake the run for `id` and append `event` to it.
+///
+/// ```gleam
+/// let assert Ok(Nil) = hive.append(bees, "match-42", 5)
+/// ```
 pub fn append(
   hive: Hive(id, state, event),
   id: id,
@@ -150,7 +194,8 @@ pub fn append(
   waggle.append(run, event)
 }
 
-/// How many runs are awake right now.
+/// How many runs are awake right now. Runs that have stopped for idleness
+/// aren't counted.
 pub fn awake(hive: Hive(id, state, event)) -> Int {
   factory.count_children(hive.supervisor)
 }
@@ -208,7 +253,7 @@ fn touch(
   monitor: Monitor,
 ) -> Result(Nil, process.Down) {
   let reply = process.new_subject()
-  process.send(run.subject, waggle.Snapshot(reply))
+  waggle.ask_snapshot(run, reply)
   let selector =
     process.new_selector()
     |> process.select_map(reply, fn(_) { Ok(Nil) })
@@ -227,13 +272,14 @@ fn register(
   run: Run(state, event),
 ) -> Registry(id, state, event) {
   case dict.get(reg.entries, id) {
-    Ok(Live(current, ..)) if current.pid == run.pid -> reg
+    // Already stored when `wake` started it.
+    Ok(Live(current, ..)) if current == run -> reg
     Ok(Restarting(waiting)) -> {
       list.each(waiting, process.send(_, Ok(run)))
-      set(reg, id, Live(run, process.monitor(run.pid)))
+      set(reg, id, Live(run, process.monitor(waggle.pid(run))))
     }
     // A restart whose Down message hasn't arrived yet, or a first start.
-    _ -> set(reg, id, Live(run, process.monitor(run.pid)))
+    _ -> set(reg, id, Live(run, process.monitor(waggle.pid(run))))
   }
 }
 
@@ -249,7 +295,7 @@ fn went_down(
     dict.to_list(reg.entries)
     |> list.find(fn(pair) {
       case pair.1 {
-        Live(run, ..) -> Ok(run.pid) == pid
+        Live(run, ..) -> Ok(waggle.pid(run)) == pid
         Restarting(..) -> False
       }
     })

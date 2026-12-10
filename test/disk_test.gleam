@@ -35,7 +35,7 @@ pub fn file_log_survives_a_killed_run_test() {
   waggle.append(run, Asked("same company?"))
   waggle.append(run, Answered(same: True, confidence: 0.91))
   let _ = waggle.snapshot(run)
-  process.kill(run.pid)
+  process.kill(waggle.pid(run))
 
   let assert Ok(restarted) = waggle.start(log, #(0, 0), count)
   assert waggle.snapshot(restarted) == #(1, 1)

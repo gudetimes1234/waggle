@@ -30,7 +30,7 @@ pub fn replay_after_crash_test() {
   waggle.append(run, 3)
   assert waggle.snapshot(run) == 5
 
-  process.kill(run.pid)
+  process.kill(waggle.pid(run))
 
   let assert Ok(restarted) = waggle.start(log, 0, sum)
   assert waggle.snapshot(restarted) == 5
