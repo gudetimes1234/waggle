@@ -140,19 +140,77 @@ so a run that crashes is started again and replays its log:
 let assert Ok(logs) = waggle.start_logs()
 let assert Ok(matches) = hive.new(logs, init, apply) |> hive.start
 
-let assert Ok(Nil) =
+let assert Ok(_) =
   hive.append(matches, "r_2", Asked("NORTHBRIDGE SYS", "North Bridge Systems Inc"))
-let assert Ok(Nil) = hive.append(matches, "r_2", PersonDecided(False))
+let assert Ok(before) = hive.append(matches, "r_2", PersonDecided(False))
 let assert Ok(run) = hive.wake(matches, "r_2")
-let before = waggle.snapshot(run)
 
 process.kill(waggle.pid(run))
 
 // The supervisor has started r_2 again, and it replayed its log.
-let assert Ok(again) = hive.wake(matches, "r_2")
-waggle.snapshot(again) == before
+hive.get(matches, "r_2") == Ok(before)
 // -> True
 ```
+
+`hive.append` returns once the event is in the log and the state, and gives
+back the state. If the run dies before it answers, the hive appends the event
+to the run that replaced it, once. A run can die after writing an event and
+before answering, so that retry can write the event twice: if an event must
+count once, give it an id and skip repeats in `apply` ([Rules for
+apply](rules-for-apply.html) shows how). `waggle.append_confirmed` does the
+same for a run you hold; plain `waggle.append` doesn't wait, and an event sent
+to a run that dies at that moment is lost.
+
+If the supervisor gives up (100 restarts in 5 seconds by default; set it with
+`hive.restart_tolerance`), the hive stops, and its calls return errors. The
+process that started it carries on.
+
+## Watching a run
+
+`hive.subscribe` returns the state now and sends every step after it. It lasts
+across crashes and idle stops, because the hive keeps it and hands it to each
+new run for the id:
+
+```gleam
+let assert Ok(#(n, state, updates)) = hive.subscribe(matches, "r_2")
+case process.receive(updates, 5000) {
+  // One new event, and the state after it.
+  Ok(waggle.Applied(state:, ..)) -> show(state)
+  // After a crash: the new run's state. Steps the old run applied but never
+  // sent are folded in.
+  Ok(waggle.Current(state:, ..)) -> show(state)
+  Error(Nil) -> Nil
+}
+```
+
+`n` counts events since the log began and never goes back, so skip an update
+whose `n` you have already seen.
+
+## Timeouts and cleanup
+
+`background_with` and `race_with` take options. A model call that may hang gets
+a timeout, an event to append when it fails, and a cleanup for anything it
+started outside the BEAM:
+
+```gleam
+waggle.background_with(
+  run,
+  fn() {
+    let child = start_the_cli(a, b)
+    // Known only once the work runs: cleaned up if it is cancelled,
+    // times out or crashes.
+    waggle.defer_cleanup(fn() { kill_os_process(child) })
+    read_answer(child)
+  },
+  waggle.options()
+    |> waggle.timeout(15_000)
+    |> waggle.on_cancel(fn() { remove_temp_folder() })
+    |> waggle.on_failure(fn(ending) { ModelFailed(string.inspect(ending)) }),
+)
+```
+
+`waggle.cancel(run)` stops all of a run's work. Killing a process doesn't stop
+a program it started, so give such work a cleanup.
 
 ## Keeping events in files
 

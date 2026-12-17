@@ -39,8 +39,12 @@ waggle.background(run, fn() {
 ## Skip events you've already seen
 
 Some sources deliver an event more than once, such as Kafka after a consumer
-restarts. waggle doesn't drop repeats for you. Give each event an id, keep the
-ids you've folded in the state, and skip repeats:
+restarts. waggle itself can too: `hive.append` and `append_confirmed` retry
+once when the run dies before it answers, and a run that died after writing
+the event leaves it in the log, so the retry writes it again. Results from
+`background`, `race` and `gather` go through the same path. waggle doesn't
+drop repeats for you. Give each event an id, keep the ids you've folded in the
+state, and skip repeats:
 
 ```gleam
 pub fn apply(state: Match, event: Event) -> Match {

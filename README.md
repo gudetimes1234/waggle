@@ -22,10 +22,12 @@ has (processes, monitors, supervisors) instead of a framework.
 | Durable execution | Runs live under an OTP supervisor; a crashed run restarts alone and replays | `crashed_run_restarts_alone_test`, `a_thousand_runs_and_a_hundred_kills_test` |
 | Checkpointers | `waggle/disk`: every event in an append-only file, synced on write | `file_log_survives_a_killed_run_test`, `disk_hive_survives_the_hive_stopping_test` |
 | Time travel, forking | `state_at`, `history`, `fork` | `state_at_and_history_test`, `fork_from_a_past_step_test` |
-| Streaming | `subscribe`: each event and the state after it | `subscribe_sees_each_step_test` |
+| Streaming | `follow` and `hive.subscribe`: the state now, then each event and the state after it, across crashes and idle stops | `follow_misses_nothing_test`, `hive_subscription_survives_a_crash_test` |
 | `Send` (map-reduce) | `gather`: every branch in its own process; a crash becomes an event | `gather_appends_every_branch_test` |
 | Interrupts | A person's decision is an `append`, any time, even mid-call | `person_can_decide_mid_step_test` |
 | (none) | `race`: first accepted answer wins, the rest are killed | `race_keeps_first_accepted_test` |
+| (none) | `append_confirmed`, `hive.append`: return once the event is logged and applied, or say why not | `appends_survive_a_run_killed_at_random_test` |
+| (none) | `background_with`, `race_with`: timeouts, and cleanups that run when work is cancelled | `background_times_out_test`, `cancel_runs_cleanups_test` |
 
 Not built: a graph builder (routing is a function you write) and Postgres or
 Kafka logs.
@@ -46,12 +48,27 @@ pub fn main() {
   // One log file per id, under ./runs
   let assert Ok(bees) = hive.new(disk.logs("runs"), fn(_id) { 0 }, apply) |> hive.start
 
-  // Wakes (or starts) the run for this id, and appends to it
-  let assert Ok(Nil) = hive.append(bees, "match-42", 5)
+  // Wakes (or starts) the run for this id, appends to it, and returns the
+  // state once the event is in the log
+  let assert Ok(5) = hive.append(bees, "match-42", 5)
 
   // Slow work in its own process; its answer is appended when it lands
   let assert Ok(run) = hive.wake(bees, "match-42")
   waggle.background(run, fn() { 10 })
+}
+```
+
+## Output on stdout
+
+A program started with `-noshell` (`gleam run`, escripts) prints OTP's reports
+on stdout: a run crashing, the hive's supervisor restarting it. They come from
+OTP, not waggle. If stdout carries your program's own output, such as a line
+protocol, move them to stderr once at startup:
+
+```gleam
+pub fn main() {
+  waggle.log_to_stderr()
+  // ...
 }
 ```
 

@@ -17,7 +17,7 @@ Model calls happen outside `apply`, and their answers come back as events.
 | Durable execution | the hive's supervisor restarts a crashed run, which replays its log |
 | Checkpointers | `waggle/disk`, or any `Log` you write |
 | Time travel, forking | `state_at`, `history`, `fork` |
-| Streaming | `subscribe` |
+| Streaming | `follow`, `hive.subscribe` |
 | `Send` (map-reduce) | `gather` |
 | Interrupts | `append` a person's decision |
 | (none built in) | `race` |
@@ -66,7 +66,7 @@ id is first woken and stops after a minute with nothing to do.
 
 ```gleam
 let assert Ok(matches) = hive.new(logs, init, apply) |> hive.start
-let assert Ok(Nil) =
+let assert Ok(_state) =
   hive.append(matches, "r_2", Asked("NORTHBRIDGE SYS", "North Bridge Systems Inc"))
 ```
 
@@ -126,10 +126,16 @@ for update in graph.stream(inputs, config, stream_mode="updates"):
 ```
 
 ```gleam
-let steps = waggle.subscribe(run)
-// Each message is Step(event:, state:), in order.
-process.receive(steps, 5000)
+// The state after n events, then Applied(n:, event:, state:) for each
+// event after it, in order.
+let assert Ok(#(n, state, updates)) = hive.subscribe(matches, "r_2")
+process.receive(updates, 5000)
 ```
+
+The hive keeps the subscription, so it carries on when the run crashes and
+restarts or stops for idleness and is woken again. After a crash, the new run
+sends `Current(n:, state:)` first. `waggle.follow` does the same for one run,
+without the hive.
 
 ## Send (map-reduce)
 
@@ -168,7 +174,8 @@ waggle.append(run, PersonDecided(False))
 
 `race` starts several calls and keeps the first answer that passes a check,
 killing the rest. Use it to ask a small model and a big one and take whichever
-is sure first.
+is sure first. `race_with` adds a timeout, and cleanups that run for the
+candidates it kills, such as stopping a CLI the candidate started.
 
 ## What waggle doesn't have
 

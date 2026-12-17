@@ -33,8 +33,11 @@
 //// }
 //// ```
 ////
+//// - `append_confirmed` waits until the event is logged and applied, and
+////   says so if the run died instead.
 //// - `waggle/hive` keeps one run per id under a supervisor, starts each run
-////   on demand and stops it when idle.
+////   on demand and stops it when idle. Its subscriptions last across
+////   restarts.
 //// - `waggle/disk` keeps logs in files.
 //// - The guides cover the rest: getting started, rules for `apply`, and how
 ////   waggle lines up with LangGraph.
