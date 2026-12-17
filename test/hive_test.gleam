@@ -31,8 +31,8 @@ pub fn one_run_per_id_test() {
 // A run with nothing to do stops, and waking it again replays its log.
 pub fn idle_run_stops_and_wakes_with_its_state_test() {
   let bees = memory_hive(50)
-  let assert Ok(Nil) = hive.append(bees, "a", 2)
-  let assert Ok(Nil) = hive.append(bees, "a", 3)
+  let assert Ok(_) = hive.append(bees, "a", 2)
+  let assert Ok(_) = hive.append(bees, "a", 3)
   let assert Ok(run) = hive.wake(bees, "a")
   assert waggle.snapshot(run) == 5
 
@@ -48,9 +48,9 @@ pub fn idle_run_stops_and_wakes_with_its_state_test() {
 // other runs keep going untouched.
 pub fn crashed_run_restarts_alone_test() {
   let bees = memory_hive(60_000)
-  let assert Ok(Nil) = hive.append(bees, "a", 2)
-  let assert Ok(Nil) = hive.append(bees, "a", 3)
-  let assert Ok(Nil) = hive.append(bees, "b", 7)
+  let assert Ok(_) = hive.append(bees, "a", 2)
+  let assert Ok(_) = hive.append(bees, "a", 3)
+  let assert Ok(_) = hive.append(bees, "b", 7)
   let assert Ok(a) = hive.wake(bees, "a")
   let assert Ok(b) = hive.wake(bees, "b")
   let _ = waggle.snapshot(a)
@@ -72,8 +72,8 @@ pub fn a_thousand_runs_and_a_hundred_kills_test() {
     list.repeat(Nil, 1000)
     |> list.index_map(fn(_, i) { int.to_string(i) })
   list.each(ids, fn(id) {
-    let assert Ok(Nil) = hive.append(bees, id, 1)
-    let assert Ok(Nil) = hive.append(bees, id, 2)
+    let assert Ok(_) = hive.append(bees, id, 1)
+    let assert Ok(_) = hive.append(bees, id, 2)
   })
   assert hive.awake(bees) == 1000
 
@@ -84,7 +84,7 @@ pub fn a_thousand_runs_and_a_hundred_kills_test() {
     process.kill(waggle.pid(run))
   })
   list.each(ids, fn(id) {
-    let assert Ok(Nil) = hive.append(bees, id, 4)
+    let assert Ok(_) = hive.append(bees, id, 4)
   })
 
   list.each(ids, fn(id) {
@@ -104,8 +104,8 @@ pub fn disk_hive_survives_the_hive_stopping_test() {
     process.spawn_unlinked(fn() {
       let assert Ok(bees) =
         hive.new(disk.logs(dir), fn(_) { 0 }, sum) |> hive.start
-      let assert Ok(Nil) = hive.append(bees, "at://did:plc:a/post/1", 2)
-      let assert Ok(Nil) = hive.append(bees, "at://did:plc:a/post/1", 3)
+      let assert Ok(_) = hive.append(bees, "at://did:plc:a/post/1", 2)
+      let assert Ok(_) = hive.append(bees, "at://did:plc:a/post/1", 3)
       let assert Ok(run) = hive.wake(bees, "at://did:plc:a/post/1")
       process.send(handoff, waggle.snapshot(run))
       process.sleep(10_000)
@@ -117,4 +117,82 @@ pub fn disk_hive_survives_the_hive_stopping_test() {
   let assert Ok(bees) = hive.new(disk.logs(dir), fn(_) { 0 }, sum) |> hive.start
   let assert Ok(run) = hive.wake(bees, "at://did:plc:a/post/1")
   assert waggle.snapshot(run) == 5
+}
+
+// An `apply` that crashes on an event crashes the run on every replay too.
+fn sum_or_crash(state: Int, event: Int) -> Int {
+  case event {
+    -1 -> panic as "a poison event"
+    _ -> state + event
+  }
+}
+
+// A hive whose supervisor gives up stops, and the process that started it
+// carries on: calls return errors instead of crashing the caller.
+pub fn hive_giving_up_does_not_kill_the_caller_test() {
+  let assert Ok(logs) = waggle.start_logs()
+  let assert Ok(bees) =
+    hive.new(logs, fn(_) { 0 }, sum_or_crash)
+    |> hive.restart_tolerance(intensity: 2, period: 5)
+    |> hive.start
+  let assert Ok(2) = hive.append(bees, "fine", 2)
+  assert hive.is_running(bees)
+
+  // The poison event is in the log before `apply` crashes on it, so every
+  // restart crashes again, and the supervisor gives up after two.
+  let assert Error(_) = hive.append(bees, "poisoned", -1)
+  process.sleep(100)
+
+  assert !hive.is_running(bees)
+  assert hive.awake(bees) == 0
+  let assert Error(_) = hive.wake(bees, "fine")
+  let assert Error(waggle.NotStarted(_)) = hive.append(bees, "fine", 3)
+  let assert Error(waggle.NotStarted(_)) = hive.get(bees, "fine")
+  let assert Error(waggle.NotStarted(_)) = hive.subscribe(bees, "fine")
+}
+
+// The restart limit is the one given: a hive allowed many restarts survives
+// a run crashing several times.
+pub fn restart_tolerance_is_respected_test() {
+  let bees =
+    {
+      let assert Ok(logs) = waggle.start_logs()
+      logs
+    }
+    |> hive.new(fn(_) { 0 }, sum)
+    |> hive.restart_tolerance(intensity: 20, period: 5)
+    |> hive.start
+  let assert Ok(bees) = bees
+  list.each([1, 2, 3, 4, 5], fn(_) {
+    let assert Ok(run) = hive.wake(bees, "a")
+    process.kill(waggle.pid(run))
+    let assert Ok(_) = hive.get(bees, "a")
+  })
+  assert hive.is_running(bees)
+}
+
+// A process that crashes takes the hive it started down with it, as a link
+// would.
+pub fn hive_stops_with_a_crashed_owner_test() {
+  let handoff = process.new_subject()
+  let owner =
+    process.spawn_unlinked(fn() {
+      process.send(handoff, memory_hive(60_000))
+      process.sleep(60_000)
+    })
+  let assert Ok(bees) = process.receive(handoff, 1000)
+  let assert Ok(_) = hive.append(bees, "a", 1)
+  process.kill(owner)
+  process.sleep(50)
+  assert !hive.is_running(bees)
+}
+
+// A process that returns normally leaves its hive running.
+pub fn hive_outlives_an_owner_that_returns_test() {
+  let handoff = process.new_subject()
+  process.spawn_unlinked(fn() { process.send(handoff, memory_hive(60_000)) })
+  let assert Ok(bees) = process.receive(handoff, 1000)
+  process.sleep(50)
+  assert hive.is_running(bees)
+  let assert Ok(1) = hive.append(bees, "a", 1)
 }
