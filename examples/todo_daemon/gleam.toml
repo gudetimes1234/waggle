@@ -1,0 +1,14 @@
+name = "todo_daemon"
+version = "1.0.0"
+description = "An example waggle daemon: to-do lists over JSON lines on stdin and stdout."
+licences = ["Apache-2.0"]
+
+[dependencies]
+waggle = { path = "../.." }
+gleam_stdlib = ">= 1.0.0 and < 2.0.0"
+gleam_erlang = ">= 1.3.0 and < 2.0.0"
+gleam_json = ">= 3.1.0 and < 4.0.0"
+simplifile = ">= 2.0.0 and < 3.0.0"
+
+[dev_dependencies]
+gleeunit = ">= 1.11.0 and < 2.0.0"
