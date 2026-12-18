@@ -15,7 +15,10 @@ their own processes, so a run keeps answering while they're in flight, and
 they can be stopped with their cleanups.
 
 It covers the same ground as LangGraph's runtime, using what the BEAM already
-has (processes, monitors, supervisors) instead of a framework.
+has (processes, monitors, supervisors) instead of a framework. Around the
+runs it has what an agent daemon needs next: projections over every run,
+workers that hold a conversation, CLIs run once or kept open, a line server
+on stdin and stdout, and test helpers.
 
 | LangGraph | waggle | Test |
 |---|---|---|
@@ -32,6 +35,11 @@ has (processes, monitors, supervisors) instead of a framework.
 | (none) | Event ids: a repeated id is dropped, across restarts, so retries never count twice | `retry_storm_with_random_kills_test`, `dedupe_across_a_hive_restart_test` |
 | (none) | Codecs: an event type can change; entries it no longer knows are skipped, and 0.2 logs still read | `codec_unknown_events_are_skipped_test`, `legacy_json_log_replays_test` |
 | (none) | `Work`: `stop`, `await`, `hive.cancel` and `hive.stop`, timeouts, and cleanups that run when work is stopped | `background_times_out_test`, `hive_cancel_reaches_earlier_work_test` |
+| (none) | Projections: one value folded from every event of every id, with no gaps or repeats across crashes | `no_gap_or_repeat_across_kills_test`, `projection_started_after_events_sees_them_all_once_test` |
+| (none) | Workers: work with an inbox that emits events as it goes, a per-message timeout, and a life beyond its run | `worker_takes_messages_and_emits_test`, `worker_outlives_its_run_test` |
+| (none) | `waggle/command`: run a CLI once, with a timeout that kills its whole tree | `timeout_kills_the_tree_test`, `cancel_kills_the_command_and_its_folder_test` |
+| (none) | `waggle/process`: a long-lived CLI spoken to in lines, killed with its process group | `stop_kills_children_left_behind_test`, `coach_like_worker_test` |
+| (none) | `waggle/serve`: a daemon that answers JSON lines on stdin and stdout | `scripted_session_test` |
 
 Not built: a graph builder (routing is a function you write) and Postgres or
 Kafka logs.
@@ -87,6 +95,12 @@ pub fn main() {
 - [Getting started](https://hexdocs.pm/waggle/getting-started.html): one run, built up step by step
 - [Rules for apply](https://hexdocs.pm/waggle/rules-for-apply.html): what `apply` may and may not do
 - [Coming from LangGraph](https://hexdocs.pm/waggle/coming-from-langgraph.html): each LangGraph feature and its waggle version
+- [Projections](https://hexdocs.pm/waggle/projections.html): one value kept up to date from every run in a hive
+- [Workers](https://hexdocs.pm/waggle/workers.html): work that takes messages and emits events as it goes
+- [Running commands](https://hexdocs.pm/waggle/running-commands.html): a CLI run once, with timeouts and cleanup
+- [Long-lived programs](https://hexdocs.pm/waggle/long-lived-programs.html): a CLI kept open and spoken to in lines
+- [Serving lines over stdin and stdout](https://hexdocs.pm/waggle/serving-lines.html): a daemon another program drives
+- [Testing](https://hexdocs.pm/waggle/testing.html): temp folders, kills, chaos and polling for tests
 
 ## Development
 

@@ -19,7 +19,11 @@
 //// - **Lasting subscriptions.** `subscribe` keeps going across crashes and
 ////   idle stops: the hive attaches it to each new run for the id.
 //// - **Work you can stop.** `cancel` stops the work started for an id, by
-////   this run or one before it; `stop` stops all of it and the hive.
+////   this run or one before it; `stop` stops all of it and the hive. A run
+////   that replaces a crashed one takes over the work its id left running.
+//// - **Projections.** `project` folds every event of every id into one
+////   value, reading the logs on start and following every run after, with
+////   no gaps or repeats across crashes.
 ////
 //// ```gleam
 //// import waggle

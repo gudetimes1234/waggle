@@ -83,6 +83,82 @@ move code from 0.2.
   an earlier run of it, and waits for the cleanups. `hive.stop(hive)` stops
   all work, waits, and stops the hive. Migrate: drop lists of watcher pids
   and copies of waggle's stop message.
+- A hive run that replaces a crashed one takes over the work its id left
+  running: it doesn't stop for idleness while that work is busy, and
+  `waggle.cancel` on it reaches that work too.
+- A result (and an emitted event, below) that finds its hive run dead or
+  silent is tried up to 4 times on the run that replaced it, under the same
+  id.
+
+### Workers: work that takes messages
+
+What a chat with a model CLI needed, and what coachd had built around 0.2's
+`background_with`:
+
+- `waggle.start_worker(run, fn(inbox, emit) -> event, options)` returns a
+  `Worker(msg)`. `waggle.send(worker, msg)` (or `process.send` to
+  `waggle.inbox(worker)`) reaches the work's inbox, a subject it owns and can
+  select on. Migrate: drop the subject a work function handed back through a
+  closure.
+- `emit(event)` inside a worker appends an event before the work ends,
+  confirmed and under an id of its own, retried on the run that replaced a
+  crashed one. Its final result comes after its last emit. Migrate: replace
+  `hive.append` calls made from inside work with `emit`.
+- `waggle.work(worker)` is the worker as `Work`: `waggle.stop` stops that one
+  worker and nothing else. The `Worker` keeps working after its run is
+  replaced. Migrate: drop hand-sent stop messages and per-worker watcher
+  bookkeeping.
+- `waggle.reply_timeout(options, ms)`: once a message is sent, the worker must
+  emit (or finish) within `ms`, or it is killed and `on_failure` gets the new
+  `ReplyTimedOut`. `timeout` still limits the whole life. Migrate: an
+  `on_failure` that matches every `BackgroundFailure` gains a
+  `ReplyTimedOut` arm (`waggle.TimedOut | waggle.ReplyTimedOut -> ..` keeps
+  the old meaning).
+
+### Projections
+
+- `hive.project(hive, ids:, init:, handle: fn(acc, id, Logged(e), state) ->
+  acc)` folds every event of every id into one value: it reads the logs `ids`
+  lists on start (without waking runs), then follows every run, including
+  ones woken later for new ids. Each event is handled once per id, in log
+  order, across crashes, restarts and idle stops: when a crashed run is
+  replaced, the events it applied but never sent are read from the log.
+- `hive.caught_up(projection, timeout)` waits until every event applied
+  before the call is handled, and returns the value: a flush.
+  `hive.stop_projection` stops one.
+- Migrate: a process that subscribed to each id, tracked `n` per id,
+  deduplicated, and read the log after a `Current` becomes a projection; a
+  start-up fold over every log becomes its first read.
+
+### New modules
+
+- `waggle/command`: run a program once (`command.new(program, args) |>
+  command.cwd |> command.stdin(FromString | FromFile | Closed) |>
+  command.timeout |> command.run`), with stdout and stderr collected apart.
+  Arguments never pass through a shell. On timeout, cancel or the caller's
+  death, the program's whole tree and its process group are killed; inside
+  work this is registered with `defer_cleanup`. `command.temp_dir()` and
+  `with_temp_dir` make folders removed with the work or process that made
+  them. Migrate: drop hand-built port code, `sh -c 'exec ... 0<file'`
+  tricks, and double folder cleanups.
+- `waggle/process`: a long-lived program spoken to in lines. `start` (PATH
+  lookup, args, cwd, env, stderr inherited, merged, to a file or discarded),
+  `send_line` (`False` once it is gone), `Line` and `Exited` messages to the
+  owner (`receive`, or `select` into a selector; long lines arrive joined),
+  and `stop`, which kills the program, its tree and its process group. A
+  relay owns the port, so the owner dying no longer closes the program's
+  stdin before the kill; inside work, `stop` is registered with
+  `defer_cleanup`. Migrate: replace hand-built child modules and their
+  `select_other` classifiers.
+- `waggle/serve`: a line server over stdin and stdout (`serve.new(state,
+  handle) |> serve.ready(line) |> serve.on_stop(f) |> serve.run`): UTF-8,
+  OTP's reports on stderr, a reader process for stdin, end of input as a
+  stop with flush, crash reports to stderr and exit code 70.
+- `waggle/testing`: `temp_dir(name)` unique across VMs, `kill_and_wait`,
+  `eventually`, `chaos`/`stop_chaos`, `os_processes_matching` and
+  `os_process_alive`.
+- `waggle.log_to_stderr` (which `serve` calls too) leaves a handler already
+  on stderr alone.
 
 ### One error type, and a tidier API
 

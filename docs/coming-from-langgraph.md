@@ -18,11 +18,15 @@ Model calls happen outside `apply`, and their answers come back as events.
 | Checkpointers | `waggle/disk`, with a codec of your choice, or any `Log` you write |
 | Time travel, forking | `state_at`, `history`, `fork`, `steps` |
 | Streaming | `follow`, `hive.subscribe` |
+| Custom stream data from a node (`get_stream_writer`) | `emit` from a worker |
+| A cross-thread view kept in sync by hand (`Store`, a database) | `hive.project` |
+| A node that keeps a conversation going | `start_worker`, with `waggle/process` for a CLI |
 | `Send` (map-reduce) | `gather` |
 | Interrupts | `append` a person's decision |
 | (none built in) | `race` |
 | (none built in) | event ids: a repeated event is dropped, so appends are safe to retry |
 | Cancelling a run | `waggle.stop(work)`, `hive.cancel`, `hive.stop` |
+| Tools that shell out | `waggle/command` (once), `waggle/process` (kept open) |
 | Graph builder | not built: routing is a function you write |
 
 ## State and reducers
@@ -151,6 +155,31 @@ restarts or stops for idleness and is woken again. After a crash, the new run
 sends `Current(n:, state:)` first. `waggle.follow` does the same for one run,
 without the hive.
 
+A node in LangGraph can stream data of its own while it runs
+(`get_stream_writer`). A waggle worker does that with `emit`: each emitted
+event is in the log and reaches subscribers before the worker's final
+result.
+
+## Views across threads
+
+LangGraph's state is per thread; a view over every thread (a dashboard, an
+index) is something you keep in sync yourself, in a `Store` or a database,
+from inside the nodes. In waggle every change is already an event, so a
+projection folds them all into one value of your own:
+
+```gleam
+let assert Ok(totals) =
+  hive.project(
+    matches,
+    ids: fn() { disk.ids("runs") },
+    init: dict.new(),
+    handle: fn(totals, id, _logged, state) { dict.insert(totals, id, state) },
+  )
+```
+
+It reads every log on start, then follows every run, with no gaps or repeats
+across crashes. See [projections](projections.html).
+
 ## Send (map-reduce)
 
 LangGraph fans out with `Send` from a conditional edge, and a reducer collects
@@ -183,6 +212,22 @@ other, and it can arrive while a model call is still running:
 ```gleam
 waggle.append(run, PersonDecided(False))
 ```
+
+## Conversations
+
+A LangGraph node runs once per step. A chat with a model that stays open
+across turns doesn't fit a step, so it lives outside the graph. In waggle it
+is a worker: work with an inbox, which emits each reply as an event and lasts
+as long as the conversation. Paired with `waggle/process`, it keeps a model
+CLI open and kills it, with everything it started, when the chat is closed or
+times out:
+
+```gleam
+let chat = waggle.start_worker(run, chat_loop, waggle.options())
+waggle.send(chat, Turn("How do I start?"))
+```
+
+See [workers](workers.html) and [long-lived programs](long-lived-programs.html).
 
 ## race: nothing like it in LangGraph
 

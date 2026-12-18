@@ -42,12 +42,17 @@
 ////
 //// - `append_with_id` makes an append safe to retry: the run drops an id it
 ////   already has, across restarts too.
+//// - `start_worker` runs work that takes messages and emits events as it
+////   goes, such as a chat with a model that stays open across turns.
 //// - `waggle/hive` keeps one run per id under a supervisor, starts each run
 ////   on demand and stops it when idle. Its subscriptions last across
-////   restarts.
+////   restarts, and its projections fold every event of every id.
 //// - `waggle/disk` keeps logs in files, with a codec of your choice.
-//// - The guides cover the rest: getting started, rules for `apply`, and how
-////   waggle lines up with LangGraph.
+//// - `waggle/command` runs a CLI once; `waggle/process` keeps one open and
+////   talks to it in lines; `waggle/serve` answers lines on stdin and
+////   stdout; `waggle/testing` helps test all of it.
+//// - The guides cover the rest: getting started, rules for `apply`,
+////   projections, workers, and how waggle lines up with LangGraph.
 
 import gleam/bool
 import gleam/dict.{type Dict}
