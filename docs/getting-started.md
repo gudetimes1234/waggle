@@ -67,13 +67,25 @@ A run needs a log to keep its events in. `start_log` keeps one in memory:
 let assert Ok(log) = waggle.start_log()
 let assert Ok(run) = waggle.start(log, init("r_2"), apply)
 
-waggle.append(run, Asked("NORTHBRIDGE SYS", "North Bridge Systems Inc"))
-waggle.snapshot(run).a
+let assert Ok(state) =
+  waggle.append_confirmed(
+    run,
+    Asked("NORTHBRIDGE SYS", "North Bridge Systems Inc"),
+    5000,
+  )
+state.a
 // -> "NORTHBRIDGE SYS"
 ```
 
-`append` writes the event to the log, then folds it into the state.
-`snapshot` asks the run for its state.
+`append_confirmed` writes the event to the log, then folds it into the state,
+and returns the state after it. `waggle.snapshot(run)` asks the run for its
+state at any time.
+
+The log keeps each event in an envelope, `waggle.Logged(id, at, n, event)`:
+an id of its own, the time the run wrote it, and its place in the log. `apply`
+only sees the event. If the state needs the time, start the run with
+`waggle.start_logged`, whose `apply` gets the whole envelope; the time comes
+from the log on replay, so `apply` stays pure.
 
 ## Calling a model
 
@@ -81,14 +93,19 @@ A model call is slow and can fail, so it runs in its own process.
 `background` starts it there and appends its answer when it lands:
 
 ```gleam
-waggle.background(run, fn() {
-  ask_small("NORTHBRIDGE SYS", "North Bridge Systems Inc")
-})
+let work =
+  waggle.background(run, fn() {
+    ask_small("NORTHBRIDGE SYS", "North Bridge Systems Inc")
+  })
 ```
 
 `ask_small` stands in for your model client, and it returns an `Event`. While
 it works, the run keeps answering `snapshot`. If it crashes, only its own
 process dies, and nothing is appended.
+
+`background` returns a `Work`. `waggle.await(work, 5000)` waits until it is
+over (its answer is in the state by then), and `waggle.stop(work)` stops it
+and waits for its cleanups.
 
 ## Two models at once
 
@@ -107,8 +124,11 @@ waggle.race(run, [fn() { ask_small(a, b) }, fn() { ask_big(a, b) }], fn(event) {
 })
 ```
 
+`race` waits as long as its candidates take; `race_with` takes a timeout (see
+"Timeouts and cleanup" below).
+
 `gather` starts several calls and keeps every answer. A call that crashes
-comes back as an event made by the second argument, and the third is appended
+comes back as an event made by the third argument, and the fourth is appended
 once every call is in:
 
 ```gleam
@@ -153,17 +173,34 @@ hive.get(matches, "r_2") == Ok(before)
 ```
 
 `hive.append` returns once the event is in the log and the state, and gives
-back the state. If the run dies before it answers, the hive appends the event
-to the run that replaced it, once. A run can die after writing an event and
-before answering, so that retry can write the event twice: if an event must
-count once, give it an id and skip repeats in `apply` ([Rules for
-apply](rules-for-apply.html) shows how). `waggle.append_confirmed` does the
-same for a run you hold; plain `waggle.append` doesn't wait, and an event sent
-to a run that dies at that moment is lost.
+back the state. If the run dies before it answers, or doesn't answer in time,
+the hive tries again on the run that replaced it (3 more times unless set with
+`hive.append_retries`). Every try carries the same event id, and a run drops
+an id it already has, so the event counts once however many tries it takes.
+
+When the event comes from outside with an id of its own (a client that may
+resend it, a queue that may deliver it twice), pass that id, and a repeat is
+dropped even across restarts of the program:
+
+```gleam
+hive.append_with(
+  matches,
+  "r_2",
+  PersonDecided(False),
+  event_id: request.id,
+  retries: 10,
+  timeout: 2000,
+)
+```
+
+`waggle.append_with_id` does the same for a run you hold. Plain
+`waggle.append` doesn't wait, and an event sent to a run that dies at that
+moment is lost.
 
 If the supervisor gives up (100 restarts in 5 seconds by default; set it with
-`hive.restart_tolerance`), the hive stops, and its calls return errors. The
-process that started it carries on.
+`hive.restart_tolerance`), the hive stops, and its calls return
+`HiveStopped`. The process that started it carries on. `hive.stop` stops it
+on purpose, after stopping its work.
 
 ## Watching a run
 
@@ -184,13 +221,17 @@ case process.receive(updates, 5000) {
 ```
 
 `n` counts events since the log began and never goes back, so skip an update
-whose `n` you have already seen.
+whose `n` you have already seen. `Applied` carries the event in its envelope:
+`Applied(logged:, state:)`, with `logged.n`, `logged.id` and `logged.at`.
+
+To read a run's events without waking it, use `hive.events(matches, "r_2")`,
+and fold them with `waggle.fold` or `waggle.steps`, the same way the run does.
 
 ## Timeouts and cleanup
 
-`background_with` and `race_with` take options. A model call that may hang gets
-a timeout, an event to append when it fails, and a cleanup for anything it
-started outside the BEAM:
+`background_with`, `race_with` and `gather_with` take options. A model call
+that may hang gets a timeout, an event to append when it fails, and a cleanup
+for anything it started outside the BEAM:
 
 ```gleam
 waggle.background_with(
@@ -205,11 +246,23 @@ waggle.background_with(
   waggle.options()
     |> waggle.timeout(15_000)
     |> waggle.on_cancel(fn() { remove_temp_folder() })
-    |> waggle.on_failure(fn(ending) { ModelFailed(string.inspect(ending)) }),
+    |> waggle.on_failure(fn(failure) {
+      case failure {
+        waggle.TimedOut -> ModelFailed("timed out")
+        waggle.Crashed(reason) -> ModelFailed(reason)
+      }
+    }),
 )
 ```
 
-`waggle.cancel(run)` stops all of a run's work. Killing a process doesn't stop
+Each kind has its own failure type, so `on_failure` handles only what can
+happen to it: `BackgroundFailure` (`TimedOut`, `Crashed`), `RaceFailure`
+(`RaceTimedOut`, `NoneAccepted`) and, for each branch of a gather,
+`BranchFailure` (`BranchTimedOut`, `BranchCrashed`).
+
+`waggle.cancel(run)` stops all of a run's work, and `hive.cancel(matches,
+"r_2")` stops all work for an id, including work started by a run of it that
+has since crashed, and waits for the cleanups. Killing a process doesn't stop
 a program it started, so give such work a cleanup.
 
 ## Keeping events in files
@@ -221,6 +274,20 @@ one stopped:
 ```gleam
 let assert Ok(matches) = hive.new(disk.logs("runs"), init, apply) |> hive.start
 ```
+
+`disk.logs` stores events as Erlang terms, which read back only with the
+event type that wrote them. To let the type change over time, store them as
+JSON with your own encoder and decoder; an entry the decoder no longer knows
+is skipped instead of crashing the run:
+
+```gleam
+let codec = disk.json(event_to_json, event_decoder())
+let assert Ok(matches) =
+  hive.new(disk.logs_with("runs", codec), init, apply) |> hive.start
+```
+
+`disk.ids("runs")` lists the ids with a log, and `disk.path("runs", id)` gives
+the file for one.
 
 ## Where next
 

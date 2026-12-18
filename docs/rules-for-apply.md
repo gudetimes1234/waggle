@@ -21,6 +21,20 @@ ModelSaid(answer) -> Match(..state, answer:, at: now())
 ModelSaid(answer:, at:) -> Match(..state, answer:, at:)
 ```
 
+The time an event was written is already kept: every event's envelope has
+`at`, stamped by the run when it writes the event and read back from the log on
+replay. Start the run with `waggle.start_logged` (or `hive.new_logged`), and
+`apply` gets the whole envelope:
+
+```gleam
+pub fn apply(state: Match, logged: waggle.Logged(Event)) -> Match {
+  case logged.event {
+    ModelSaid(answer) -> Match(..state, answer:, at: logged.at)
+    _ -> state
+  }
+}
+```
+
 ## Model calls go outside
 
 A model call is the most common thing that doesn't belong in `apply`. Make it
@@ -36,28 +50,32 @@ waggle.background(run, fn() {
 })
 ```
 
-## Skip events you've already seen
+## Repeated events are dropped for you
 
 Some sources deliver an event more than once, such as Kafka after a consumer
-restarts. waggle itself can too: `hive.append` and `append_confirmed` retry
-once when the run dies before it answers, and a run that died after writing
-the event leaves it in the log, so the retry writes it again. Results from
-`background`, `race` and `gather` go through the same path. waggle doesn't
-drop repeats for you. Give each event an id, keep the ids you've folded in the
-state, and skip repeats:
+restarts, or a client that resends an event it never heard back about. waggle's
+own retries do too: `hive.append` tries again when the run dies before it
+answers.
+
+Every event has an id, and a run drops an id it already has before writing
+it, so `apply` never sees a repeat. The ids come back from the log when a run
+starts, so this holds across crashes and restarts. When an event arrives with
+an id of its own, pass it on, and a repeat from the source is dropped too:
 
 ```gleam
-pub fn apply(state: Match, event: Event) -> Match {
-  case set.contains(state.seen, event.id) {
-    True -> state
-    False -> {
-      let state = Match(..state, seen: set.insert(state.seen, event.id))
-      // ... handle the event
-      state
-    }
-  }
-}
+hive.append_with(
+  matches,
+  "r_2",
+  event,
+  event_id: message.id,
+  retries: 10,
+  timeout: 2000,
+)
 ```
+
+`apply` no longer needs a `seen` set. (A log written by waggle 0.2 can hold an
+event twice; give those events their ids with `disk.legacy`, and the replay
+drops the repeat.)
 
 ## Don't crash on events you didn't expect
 
@@ -70,7 +88,19 @@ output before it becomes an event.
 
 ## Changing the event type
 
-A `waggle/disk` file stores events as Erlang terms. Read it back with the
-same event type that wrote it. Adding a constructor is safe. Renaming or
-removing one, or changing its fields, leaves old files that the new code can't
-fold.
+`disk.logs` stores events as Erlang terms. Read it back with the same event
+type that wrote it. Adding a constructor is safe. Renaming or removing one, or
+changing its fields, leaves old entries that the new code can't read.
+
+For an event type that will change, give the log a codec that you control,
+such as JSON:
+
+```gleam
+disk.logs_with("runs", disk.json(event_to_json, event_decoder()))
+```
+
+Then a new field gets a default in the decoder (`decode.optional_field`), and
+a variant you remove stops decoding. An entry the decoder can't read is
+skipped (`disk.Skip`, the default): the run starts without it, its id still
+counts as seen, and `waggle.read_contents` lists it with the reason. Set
+`disk.on_unknown(codec, disk.Fail)` to refuse to start instead.

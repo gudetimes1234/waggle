@@ -15,12 +15,14 @@ Model calls happen outside `apply`, and their answers come back as events.
 | State and reducers | `init(id)` and `apply(state, event) -> state` |
 | Threads (`thread_id`) | `waggle/hive`, one run per id |
 | Durable execution | the hive's supervisor restarts a crashed run, which replays its log |
-| Checkpointers | `waggle/disk`, or any `Log` you write |
-| Time travel, forking | `state_at`, `history`, `fork` |
+| Checkpointers | `waggle/disk`, with a codec of your choice, or any `Log` you write |
+| Time travel, forking | `state_at`, `history`, `fork`, `steps` |
 | Streaming | `follow`, `hive.subscribe` |
 | `Send` (map-reduce) | `gather` |
 | Interrupts | `append` a person's decision |
 | (none built in) | `race` |
+| (none built in) | event ids: a repeated event is dropped, so appends are safe to retry |
+| Cancelling a run | `waggle.stop(work)`, `hive.cancel`, `hive.stop` |
 | Graph builder | not built: routing is a function you write |
 
 ## State and reducers
@@ -93,8 +95,13 @@ with SqliteSaver.from_conn_string("runs.db") as checkpointer:
 hive.new(disk.logs("runs"), init, apply)
 ```
 
-A `Log` is two functions, `read` and `write`, so a log in Postgres or Kafka is
-one more pair of them. waggle doesn't ship those yet.
+Each event is kept in an envelope: its id, the time it was written and its
+place in the log (`waggle.Logged`). `disk.logs` stores the events as Erlang
+terms; `disk.logs_with(dir, disk.json(encode, decoder))` stores them as JSON,
+so the event type can change and old entries it no longer knows are skipped.
+
+A `Log` is two functions, `read` and `write` (`waggle.new_log`), so a log in
+Postgres or Kafka is one more pair of them. waggle doesn't ship those yet.
 
 ## Time travel and forking
 
@@ -109,14 +116,21 @@ graph.invoke(None, fork_config)
 waggle works the past states out from the events:
 
 ```gleam
-waggle.state_at(log, init("r_2"), apply, 2)  // the state after 2 events
-waggle.history(log, init("r_2"), apply)      // the state after each one
+waggle.state_at(log, init("r_2"), apply, 2)  // Ok(the state after event 2)
+waggle.history(log, init("r_2"), apply)      // Ok(the state after each one)
+
+// Each event with the state after it, from any list of events.
+let assert Ok(events) = hive.events(matches, "r_2")
+waggle.steps(events, init("r_2"), apply)
 
 // Copy the first 2 events into a new log, and carry on from there.
 let assert Ok(other) = waggle.start_log()
-waggle.fork(log, 2, other)
+let assert Ok(Nil) = waggle.fork(log, 2, other)
 let assert Ok(retry) = waggle.start(other, init("r_2"), apply)
 ```
+
+The same fold with a different `apply` replays real history under new rules:
+`waggle.fold(events, init("r_2"), apply_with_new_numbers)`.
 
 ## Streaming
 
@@ -126,8 +140,8 @@ for update in graph.stream(inputs, config, stream_mode="updates"):
 ```
 
 ```gleam
-// The state after n events, then Applied(n:, event:, state:) for each
-// event after it, in order.
+// The state after event n, then Applied(logged:, state:) for each event
+// after it, in order; logged.n is its place in the log.
 let assert Ok(#(n, state, updates)) = hive.subscribe(matches, "r_2")
 process.receive(updates, 5000)
 ```
