@@ -281,10 +281,13 @@ pub fn start(
   // the caller doesn't.
   let keeper =
     process.spawn_unlinked(fn() {
+      // Watched before the hive is handed over: an owner that returns at
+      // once must read as a normal end, not as one already gone.
+      let watching = process.monitor(owner)
       let started = start_parts(config, process.self())
       process.send(handoff, started)
       case started {
-        Ok(_) -> keep(owner)
+        Ok(_) -> keep(watching)
         Error(_) -> Nil
       }
     })
@@ -313,8 +316,7 @@ fn describe_down(down: process.Down) -> String {
   }
 }
 
-fn keep(owner: Pid) -> Nil {
-  let monitor = process.monitor(owner)
+fn keep(monitor: Monitor) -> Nil {
   let selector =
     process.new_selector()
     |> process.select_specific_monitor(monitor, fn(down) { down.reason })

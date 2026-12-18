@@ -119,50 +119,38 @@ pub fn no_gap_or_repeat_across_kills_test() {
       init: dict.new(),
       handle: record,
     )
-  let chaos =
-    testing.chaos(
-      fn() {
-        let assert Ok(id) = list.first(list.sample(ids, 1))
-        case hive.wake(bees, id) {
-          Ok(run) -> Ok(waggle.pid(run))
-          Error(_) -> Error(Nil)
-        }
-      },
-      every: 12,
-      max: 40,
-    )
+  // Appenders keep going until the killer has killed 40 times.
+  let stops = process.new_subject()
   let done = process.new_subject()
   list.each(ids, fn(id) {
     process.spawn(fn() {
-      list.each(one_to(80), fn(n) {
-        let assert Ok(_) =
-          hive.append_with(
-            bees,
-            id,
-            n,
-            event_id: id <> "-" <> int.to_string(n),
-            retries: 50,
-            timeout: 2000,
-          )
-        // Now and then long enough for the run to stop for idleness.
-        case n % 20 {
-          0 -> process.sleep(40)
-          _ -> Nil
-        }
-      })
-      process.send(done, id)
+      let stop = process.new_subject()
+      process.send(stops, stop)
+      let sent = append_until(bees, id, stop, 1)
+      process.send(done, #(id, sent))
     })
   })
-  list.each(ids, fn(_) {
-    let assert Ok(_) = process.receive(done, 60_000)
-  })
-  let kills = testing.stop_chaos(chaos)
-  assert kills == 40
+  let stops =
+    list.map(ids, fn(_) {
+      let assert Ok(stop) = process.receive(stops, 1000)
+      stop
+    })
+  let killed = process.new_subject()
+  process.spawn(fn() { process.send(killed, kill_runs(bees, ids, 40)) })
+  let assert Ok(Nil) = process.receive(killed, 30_000)
+  list.each(stops, process.send(_, Nil))
+  let sent =
+    list.map(ids, fn(_) {
+      let assert Ok(pair) = process.receive(done, 60_000)
+      pair
+    })
+    |> dict.from_list
 
   let assert Ok(all) = hive.caught_up(seen, 10_000)
   list.each(ids, fn(id) {
     let got = seen_of(all, id)
-    assert list.map(got, fn(step) { step.1 }) == one_to(80)
+    let assert Ok(last) = dict.get(sent, id)
+    assert list.map(got, fn(step) { step.1 }) == one_to(last)
     assert got == expected(bees, id)
   })
 
@@ -216,4 +204,44 @@ pub fn stop_projection_test() {
 
 fn one_to(n: Int) -> List(Int) {
   int.range(from: n, to: 0, with: [], run: fn(acc, i) { [i, ..acc] })
+}
+
+// Append 1, 2, 3, ... to `id` until told to stop; returns the last one.
+fn append_until(bees, id: String, stop, n: Int) -> Int {
+  let assert Ok(_) =
+    hive.append_with(
+      bees,
+      id,
+      n,
+      event_id: id <> "-" <> int.to_string(n),
+      retries: 50,
+      timeout: 2000,
+    )
+  // Now and then long enough for the run to stop for idleness.
+  case n % 20 {
+    0 -> process.sleep(40)
+    _ -> Nil
+  }
+  case process.receive(stop, 0) {
+    Ok(Nil) -> n
+    Error(Nil) -> append_until(bees, id, stop, n + 1)
+  }
+}
+
+// Kill a random id's run, `left` times, at random intervals.
+fn kill_runs(bees, ids: List(String), left: Int) -> Nil {
+  case left {
+    0 -> Nil
+    _ -> {
+      process.sleep(5 + int.random(15))
+      let assert Ok(id) = list.first(list.sample(ids, 1))
+      case hive.wake(bees, id) {
+        Ok(run) -> {
+          process.kill(waggle.pid(run))
+          kill_runs(bees, ids, left - 1)
+        }
+        Error(_) -> kill_runs(bees, ids, left)
+      }
+    }
+  }
 }
