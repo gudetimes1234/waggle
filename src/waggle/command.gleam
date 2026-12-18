@@ -167,9 +167,9 @@ pub fn describe_error(error: CommandError) -> String {
 /// `/tmp`), named so that no other call, VM or run gets the same one.
 ///
 /// It is removed when the process that made it ends, for any reason, and
-/// when the waggle work that made it is stopped or times out. Work runs in a process of its own, so a folder made inside
-/// work lasts exactly as long as the work. In a long-lived process, use
-/// `with_temp_dir` instead.
+/// when the waggle work that made it is stopped or times out. Work runs in
+/// a process of its own, so a folder made inside work lasts exactly as long
+/// as the work. In a long-lived process, use `with_temp_dir` instead.
 pub fn temp_dir() -> Result(String, CommandError) {
   use dir <- result.try(
     make_temp_dir("waggle") |> result.map_error(CannotStart),
