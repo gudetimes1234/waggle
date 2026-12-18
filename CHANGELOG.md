@@ -28,8 +28,10 @@ Events and logs:
   across restarts, and retries never count twice.
 - `waggle.append_with_id(run, id, event, timeout)` appends under your own id;
   `waggle.new_id()` makes one (26 characters, unique, sortable).
-  `hive.append_with(hive, id, event, event_id:, retries:, timeout:)` does the
-  same through a hive.
+  `hive.append_with_id(hive, id, event, event_id:)` does the same through a
+  hive, with the hive's retries and timeout, and
+  `hive.append_with(hive, id, event, event_id:, retries:, timeout:)` with
+  your own.
 - `hive.append` tries again (3 more times unless `hive.append_retries`) on a
   run that died or didn't answer, under the same event id.
 - `waggle.new_log(read:, write:)`, `waggle.read`, `waggle.read_contents` (with
@@ -50,8 +52,9 @@ Events and logs:
 
 Work:
 
-- `waggle.stop(work)`, `waggle.stop_all(works)` and `waggle.await(work,
-  timeout)` on the `Work` that `background`, `race` and `gather` return.
+- `waggle.stop(work)`, `waggle.stop_all(works)`, `waggle.await(work,
+  timeout)` and `waggle.is_running(work)` on the `Work` that `background`,
+  `race` and `gather` return.
 - `waggle.gather_with(run, branches, done, options)`, with a timeout for the
   whole gather.
 - `hive.cancel(hive, id)` stops all work of an id, including work started by
@@ -65,7 +68,9 @@ Work:
   reaches its inbox; `emit(event)` appends an event before the work ends,
   confirmed; `waggle.work(worker)` is the worker as `Work`. A worker outlives
   the run that started it and carries on with the run that replaced it.
-  `waggle.reply_timeout(options, ms)` gives each message a deadline.
+  `waggle.reply_timeout(options, ms)` gives each message a deadline. A
+  worker's `on_failure` gets a `WorkerFailure`: `WorkerTimedOut`,
+  `ReplyTimedOut` or `WorkerCrashed(reason)`.
 
 Hives:
 
@@ -74,6 +79,10 @@ Hives:
   run after, once per event, in log order, across crashes, restarts and idle
   stops. `hive.caught_up(projection, timeout)` waits until it has handled
   every event applied before the call. `hive.stop_projection` stops one.
+- `hive.project_with(hive, ids:, init:, replay:, replayed:, handle:)` tells
+  the start apart: `replay` folds the events read from the logs on start,
+  `replayed` runs once with their value, and `handle` gets every event
+  after, so side effects needn't run once per old event at every start.
 - Timeouts on the config: `hive.wake_timeout`, `hive.append_timeout`,
   `hive.get_timeout` and `hive.append_retries`.
 
@@ -209,10 +218,11 @@ after.
   ```
 
 - **One failure type per kind of work** (0.2). `Ending` and `Cancelled` are
-  gone: `background_with` and workers get a `BackgroundFailure` (`TimedOut`,
-  `ReplyTimedOut`, `Crashed`), `race_with` a `RaceFailure` (`RaceTimedOut`,
-  `NoneAccepted`), `gather_with` a `BranchFailure` for each branch
-  (`BranchTimedOut`, `BranchCrashed`). Stopped work appends nothing.
+  gone: `background_with` gets a `BackgroundFailure` (`TimedOut`,
+  `Crashed`), `race_with` a `RaceFailure` (`RaceTimedOut`, `NoneAccepted`),
+  `gather_with` a `BranchFailure` for each branch (`BranchTimedOut`,
+  `BranchCrashed`), and the new workers a `WorkerFailure`. Stopped work
+  appends nothing.
 
   ```gleam
   // before (0.2)
@@ -225,7 +235,7 @@ after.
   // after, for background_with
   waggle.on_failure(options, fn(failure) {
     case failure {
-      waggle.TimedOut | waggle.ReplyTimedOut -> ModelFailed("timed out")
+      waggle.TimedOut -> ModelFailed("timed out")
       waggle.Crashed(reason) -> ModelFailed(reason)
     }
   })
@@ -244,7 +254,7 @@ after.
       False -> Match(..count(state, event), seen: set.insert(state.seen, id))
     }
   // after: pass the id, and apply only counts
-  hive.append_with(bees, "match-42", event, event_id: id, retries: 3, timeout: 5000)
+  hive.append_with_id(bees, "match-42", event, event_id: id)
   ```
 
 - **Log files gain an envelope and a checksum.** 0.1 and 0.2 files still
@@ -271,6 +281,12 @@ after.
 
 ### Fixed
 
+- Stopping work on a hive run (`waggle.stop`, `hive.cancel`, `hive.stop`)
+  waits until a `waggle/command` program it was running, and that
+  program's process group, are killed, as it already did on a plain run.
+  The command's guard and the work's cleanup raced to kill it, and the one
+  that lost returned at once, so an app that halted right after
+  `hive.stop` could leave the program running.
 - Reading a log file never crashes. Damaged bytes in the middle of a file
   crashed the run on replay (or ended the read early, leaving later events
   out); now the damaged frame is skipped and reading carries on at the next
