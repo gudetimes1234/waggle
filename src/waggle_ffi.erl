@@ -211,12 +211,17 @@ shutdown(Pid) ->
 %% ---------------------------------------------------------------- logging
 
 %% Under -noshell the default logger handler writes to stdout. Move it to
-%% stderr, keeping its level, filters and formatter.
+%% stderr, keeping its level, filters and formatter. Does nothing once the
+%% handler already writes to stderr, so calling it twice is harmless.
+%% (waggle/serve calls this one too.)
 log_to_stderr() ->
     case logger:get_handler_config(default) of
+        {ok, #{config := #{type := standard_error}}} ->
+            nil;
         {ok, Config} ->
             _ = logger:remove_handler(default),
-            Keep = maps:with([level, filters, filter_default, formatter], Config),
+            Keep = maps:with([level, filters, filter_default, formatter],
+                             Config),
             _ = logger:add_handler(default, logger_std_h,
                                    Keep#{config => #{type => standard_error}}),
             nil;

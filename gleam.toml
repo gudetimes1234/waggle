@@ -11,6 +11,9 @@ pages = [
   { title = "Getting started", path = "getting-started.html", source = "./docs/getting-started.md" },
   { title = "Rules for apply", path = "rules-for-apply.html", source = "./docs/rules-for-apply.md" },
   { title = "Coming from LangGraph", path = "coming-from-langgraph.html", source = "./docs/coming-from-langgraph.md" },
+  { title = "Running commands", path = "running-commands.html", source = "./docs/running-commands.md" },
+  { title = "Serving lines over stdin and stdout", path = "serving-lines.html", source = "./docs/serving-lines.md" },
+  { title = "Testing", path = "testing.html", source = "./docs/testing.md" },
 ]
 
 [dependencies]
