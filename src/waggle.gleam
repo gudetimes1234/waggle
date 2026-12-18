@@ -999,7 +999,7 @@ pub fn unfollow(
 }
 
 /// Stop every piece of work this run started and that hasn't finished:
-/// `background` work, `race` candidates and `gather` branches. Their results
+/// `background` work, `race` candidates, `gather` branches and workers. Their results
 /// are never appended. Returns at once; the work runs its cleanups as it
 /// stops. Use `stop` on a `Work` to wait for that, and `hive.cancel` to reach
 /// work started by an earlier run of the same id.
@@ -1009,8 +1009,9 @@ pub fn cancel(run: Run(state, event)) -> Nil {
 
 // ---------------------------------------------------------------- work
 
-/// Work started by `background`, `race` or `gather`: a process that watches
-/// it, appends its result, and runs its cleanups if it doesn't finish.
+/// Work started by `background`, `race` or `gather`, or a worker's
+/// (`work(worker)`): a process that watches it, appends its result, and runs
+/// its cleanups if it doesn't finish.
 pub opaque type Work {
   Work(pid: Pid)
 }
@@ -1116,7 +1117,7 @@ pub fn on_cancel(
 /// waggle.options()
 /// |> waggle.on_failure(fn(failure) {
 ///   case failure {
-///     waggle.TimedOut -> JudgeFailed("timed out")
+///     waggle.TimedOut | waggle.ReplyTimedOut -> JudgeFailed("timed out")
 ///     waggle.Crashed(reason) -> JudgeFailed(reason)
 ///   }
 /// })
@@ -1128,8 +1129,8 @@ pub fn on_failure(
   Options(..options, on_failure: Some(failed))
 }
 
-/// Called from inside `background`, `race` or `gather` work: run `cleanup` if
-/// this work doesn't finish, because it is stopped, times out, loses a race
+/// Called from inside `background`, `race` or `gather` work, or a worker: run
+/// `cleanup` if this work doesn't finish, because it is stopped, times out, loses a race
 /// or crashes. Use it for things the work only learns while it runs, such as
 /// the OS process id of a CLI it started. Does nothing elsewhere.
 ///

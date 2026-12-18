@@ -632,8 +632,8 @@ pub fn unsubscribe(
   process.send(hive.registry, Unfollow(id, updates))
 }
 
-/// Stop the work started for `id` (`background`, `race`, `gather`) that is
-/// still running, whichever run of the id started it: the one awake now, or
+/// Stop the work started for `id` (`background`, `race`, `gather`, workers)
+/// that is still running, whichever run of the id started it: the one awake now, or
 /// one that crashed or stopped since. Returns once every piece has run its
 /// cleanups. Nothing is appended for stopped work. Doesn't wake the run.
 ///
