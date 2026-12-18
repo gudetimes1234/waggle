@@ -71,11 +71,11 @@ import waggle/internal
 /// An event as the log keeps it.
 ///
 /// - `id`: unique per event. A run drops an event whose id it already has,
-///   so an append is safe to retry. Events read from a waggle 0.2 log have
-///   the id their `disk.legacy` reader gave them, or `""`; an empty id is
-///   never treated as a repeat.
+///   so an append is safe to retry. Events read from a waggle 0.1 or 0.2
+///   log have the id their `disk.legacy` reader gave them, or `""`; an empty
+///   id is never treated as a repeat.
 /// - `at`: when the run wrote it, in ms since the Unix epoch (system time).
-///   0 for 0.2 events with no time of their own.
+///   0 for 0.1 and 0.2 events with no time of their own.
 /// - `n`: its place in the log. The first event is 1, and each one after it
 ///   is one more.
 /// - `event`: the event itself.
@@ -156,8 +156,8 @@ pub fn new_log(
 /// Every event in the log, oldest first, without starting a run. Safe while
 /// a run writes to the log: you get the events written before the read.
 ///
-/// The events are as stored: a log written by waggle 0.2 can hold the same
-/// event twice. `fold` and `steps` skip the repeat the way a run does.
+/// The events are as stored: a log written by waggle 0.1 or 0.2 can hold
+/// the same event twice. `fold` and `steps` skip the repeat the way a run does.
 pub fn read(log: Log(event)) -> Result(List(Logged(event)), LogError) {
   log.read() |> result.map(fn(contents) { contents.events })
 }

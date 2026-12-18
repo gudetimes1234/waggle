@@ -75,9 +75,9 @@ hive.append_with(
 )
 ```
 
-`apply` no longer needs a `seen` set. (A log written by waggle 0.2 can hold an
-event twice; give those events their ids with `disk.legacy`, and the replay
-drops the repeat.)
+`apply` no longer needs a `seen` set. (A log written by waggle 0.1 or 0.2
+can hold an event twice; give those events their ids with `disk.legacy`, and
+the replay drops the repeat.)
 
 ## Don't crash on events you didn't expect
 

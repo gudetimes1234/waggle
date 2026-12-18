@@ -53,10 +53,12 @@ pub fn main() {
 }
 ```
 
-For a whole program, see `examples/todo_daemon` in the repository: a daemon
-that answers JSON lines on stdin and stdout, keeps its lists in JSON log
-files, keeps a summary file up to date from every list, and sorts a list by
-running `sort`. Its README has a session to try.
+For a whole program, see
+[`examples/todo_daemon`](https://tangled.org/gudetimes.tngl.sh/waggle/blob/v0.3.0/examples/todo_daemon/README.md)
+in the repository: a daemon that answers JSON lines on stdin and stdout,
+keeps its lists in JSON log files, keeps a summary file up to date from
+every list, and sorts a list by running `sort`. Its README has a session to
+try.
 
 ## Compared with LangGraph
 
@@ -78,7 +80,7 @@ The last column names a test that shows it.
 | (none) | `race`: the first accepted answer wins, the rest are killed | `race_keeps_first_accepted_test` |
 | (none) | `hive.append`, `append_confirmed`: return once the event is logged and applied, or say why not | `hive_run_killed_before_the_append_retries_on_the_next_test` |
 | (none) | Event ids: a repeated id is dropped, across restarts, so retries never count twice | `retry_storm_with_random_kills_test`, `dedupe_across_a_hive_restart_test` |
-| (none) | Codecs: the event type can change; entries it no longer knows are skipped, and 0.2 logs still read | `codec_unknown_events_are_skipped_test`, `legacy_json_log_replays_test` |
+| (none) | Codecs: the event type can change; entries it no longer knows are skipped, and 0.1 and 0.2 logs still read | `codec_unknown_events_are_skipped_test`, `legacy_json_log_replays_test` |
 | (none) | `Work`: `stop`, `await`, `hive.cancel`, `hive.stop`, timeouts, and cleanups that run when work is stopped | `background_times_out_test`, `hive_cancel_reaches_earlier_work_test` |
 | (none) | Projections: one value folded from every event of every id, with no gaps or repeats across crashes | `no_gap_or_repeat_across_kills_test`, `projection_started_after_events_sees_them_all_once_test` |
 | (none) | Workers: work with an inbox, a timeout per message, and a life beyond the run that started it | `worker_outlives_its_run_test` |
@@ -96,7 +98,7 @@ so you can write one).
 |---|---|
 | `waggle` | One run: `start`, `append`, `snapshot`, `follow`; work with `background`, `race`, `gather` and `start_worker`; replay with `fold`, `steps`, `state_at`, `history`, `fork` |
 | `waggle/hive` | Many runs, one per id, under a supervisor: woken on demand, stopped when idle, with lasting subscriptions and projections |
-| `waggle/disk` | Logs in files, checksummed and synced, with Erlang-term or JSON codecs, and a reader for 0.2 files |
+| `waggle/disk` | Logs in files, checksummed and synced, with Erlang-term or JSON codecs, and a reader for 0.1 and 0.2 files |
 | `waggle/command` | Run a program once and collect its output, with stdin, a timeout and temp folders; never through a shell |
 | `waggle/process` | Keep a program running and talk to it in lines; stopping it kills its whole process group |
 | `waggle/serve` | A line server over stdin and stdout, for a daemon another program drives |

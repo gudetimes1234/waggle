@@ -305,5 +305,5 @@ the file for one.
 - [Coming from LangGraph](coming-from-langgraph.html): each LangGraph feature
   and its waggle version.
 
-The `examples/todo_daemon` folder of the source repository puts most of
-these together in one small daemon you can run and drive by hand.
+The [`examples/todo_daemon`](https://tangled.org/gudetimes.tngl.sh/waggle/blob/v0.3.0/examples/todo_daemon/README.md) folder of the source repository puts
+most of these together in one small daemon you can run and drive by hand.
