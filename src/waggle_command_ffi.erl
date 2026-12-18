@@ -1,7 +1,7 @@
 -module(waggle_command_ffi).
 -export([find_program/2, check_dir/1, check_file/1, start/5, finish/2,
-         abandon/1, kill_tree/1, make_temp_dir/1, guard_dir/1, release/1,
-         remove_dir/1, run_then/2]).
+         abandon/1, kill_tree/1, kill_group/1, kill_all/1, make_temp_dir/1,
+         guard_dir/1, release/1, remove_dir/1, run_then/2, to_utf8/1]).
 
 %% Every command runs through this fixed line. It is never built from user
 %% text: the stdin file, the stderr file, the program and its arguments
@@ -120,7 +120,7 @@ finish({command, Port, OsPid, Done, Scratch, ErrPath, Guard}, TimeoutMs) ->
                 mark_done(Done),
                 {exited, Status, to_utf8(Out), read_text(ErrPath)};
             {timed_out, Out} ->
-                kill_tree(OsPid),
+                kill_all(OsPid),
                 mark_done(Done),
                 %% Whatever it wrote before it died, then the exit.
                 Rest = case collect(Port, erlang:monotonic_time(millisecond)
@@ -162,7 +162,7 @@ drop(Port) ->
 %% a process id the OS has since given to another program is never killed.
 abandon({command, _Port, OsPid, Done, Scratch, _ErrPath, _Guard}) ->
     case atomics:compare_exchange(Done, 1, 0, 1) of
-        ok -> kill_tree(OsPid);
+        ok -> kill_all(OsPid);
         _ -> ok
     end,
     remove_dir(Scratch),
@@ -188,7 +188,7 @@ guard(Ref, Done, Scratch, OsPid) ->
                 none -> ok;
                 _ ->
                     case atomics:compare_exchange(Done, 1, 0, 1) of
-                        ok -> kill_tree(OsPid);
+                        ok -> kill_all(OsPid);
                         _ -> ok
                     end
             end,
@@ -220,6 +220,36 @@ kill_tree(OsPid) when is_integer(OsPid), OsPid > 1 ->
 kill_tree(_) ->
     nil.
 
+%% Kill every process in the process group Pgid at once (`kill -KILL --
+%% -Pgid`). Each program an Erlang port starts leads a group of its own
+%% (erl_child_setup calls setsid), so this reaches what it left behind: a
+%% child whose parent has exited is no longer in the tree under it, but is
+%% still in its group. Only a group with a member, other than this VM and
+%% not this VM's own group, is signalled.
+kill_group(Pgid) when is_integer(Pgid), Pgid > 1 ->
+    Me = list_to_integer(os:getpid()),
+    Table = ps_groups(),
+    Mine = proplists:get_value(Me, Table),
+    Members = [P || {P, G} <- Table, G =:= Pgid, P =/= Me],
+    case Members =/= [] andalso Mine =/= Pgid of
+        true -> _ = os_run("kill", ["-KILL", "--", "-" ++ integer_to_list(Pgid)]);
+        false -> ok
+    end,
+    nil;
+kill_group(_) ->
+    nil.
+
+%% The tree under OsPid, then the group it leads.
+kill_all(OsPid) ->
+    kill_tree(OsPid),
+    kill_group(OsPid).
+
+ps_groups() ->
+    case os_run("ps", ["-A", "-o", "pid=", "-o", "pgid="]) of
+        {ok, Out} -> pairs(Out);
+        error -> []
+    end.
+
 descend(Known, Me) ->
     New = [P || {P, Parent} <- ps_table(),
                 lists:member(Parent, Known),
@@ -234,21 +264,23 @@ descend(Known, Me) ->
 
 ps_table() ->
     case os_run("ps", ["-A", "-o", "pid=", "-o", "ppid="]) of
-        {ok, Out} ->
-            lists:filtermap(
-              fun(Line) ->
-                      case string:lexemes(Line, " \t") of
-                          [A, B] ->
-                              try {true, {binary_to_integer(A),
-                                          binary_to_integer(B)}}
-                              catch _:_ -> false
-                              end;
-                          _ -> false
-                      end
-              end,
-              binary:split(Out, <<"\n">>, [global, trim_all]));
+        {ok, Out} -> pairs(Out);
         error -> []
     end.
+
+%% Lines of two integers, as {A, B}.
+pairs(Out) ->
+    lists:filtermap(
+      fun(Line) ->
+              case string:lexemes(Line, " \t") of
+                  [A, B] ->
+                      try {true, {binary_to_integer(A), binary_to_integer(B)}}
+                      catch _:_ -> false
+                      end;
+                  _ -> false
+              end
+      end,
+      binary:split(Out, <<"\n">>, [global, trim_all])).
 
 signal(Sig, Pids) ->
     _ = os_run("kill", [Sig | [integer_to_list(P) || P <- Pids]]),

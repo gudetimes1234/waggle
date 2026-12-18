@@ -20,10 +20,11 @@
 ////   more.
 //// - stdout and stderr are collected separately: a program's JSON on stdout
 ////   stays parseable however much it warns on stderr.
-//// - On timeout, the program and every process it started are killed.
+//// - On timeout, the program, every process under it and every process
+////   left in its process group are killed.
 //// - Inside `waggle.background_with` or `race_with` work, a command still
 ////   running when the work is cancelled or times out is killed with its
-////   whole process tree. The same happens if the process that called `run`
+////   whole process tree and group. The same happens if the process that called `run`
 ////   dies for any other reason.
 ////
 //// Linux and macOS. The program runs through `/bin/sh` only to point its
@@ -204,7 +205,8 @@ pub fn with_temp_dir(f: fn(String) -> a) -> Result(a, CommandError) {
 /// Kill an OS process and every process under it: each is stopped first
 /// (SIGSTOP), so it can't start another while its children are looked up,
 /// then the whole tree is killed (SIGKILL). `run` does this on timeout and
-/// cancel; this is for processes started some other way.
+/// cancel, then kills the program's process group too; this is for
+/// processes started some other way.
 @external(erlang, "waggle_command_ffi", "kill_tree")
 pub fn kill_tree(os_pid: Int) -> Nil
 

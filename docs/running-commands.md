@@ -72,7 +72,10 @@ way to tell which call they came from.)
 
 A program is stopped together with every process it started, not only the
 one `run` started: each is paused first, so it can't start another while its
-children are looked up, and then the whole tree is killed. That happens:
+children are looked up, and then the whole tree is killed. Then its process
+group is killed too: every program an Erlang port starts leads a group of its
+own, so a child whose parent has already exited (and so is no longer in the
+tree) still goes. That happens:
 
 - when `timeout` runs out;
 - when `background_with` or `race_with` work that is running the command is
@@ -99,9 +102,9 @@ waggle.background_with(
 )
 ```
 
-Two things a tree kill can't reach: a process that has already left the tree
-(a daemon that forked twice to detach itself), and children a program leaves
-behind after it exits normally. A child that keeps the program's stdout open
+Two things this can't reach: a process that started a session of its own (a
+daemon that detached itself), and children a program leaves behind after it
+exits normally. A child that keeps the program's stdout open
 also makes `run` wait until it exits, as a shell's `$(...)` would, so give
 such programs a timeout.
 
