@@ -465,3 +465,22 @@ fn upto(from: Int, to: Int) -> List(Int) {
     False -> [from, ..upto(from + 1, to)]
   }
 }
+
+// A 0.2 file whose last write was cut short, then appended to by a 0.3 run:
+// the old events, the new one, and nothing lost in between.
+pub fn legacy_log_with_a_torn_tail_takes_new_events_test() {
+  let file = copy_fixture("v2_terms.log")
+  // Half a 0.2 frame.
+  append_bytes(file, <<0, 0, 0, 30, 131, 104>>)
+  let log = disk.log(file)
+  let assert Ok(run) = waggle.start(log, #(0, 0), count)
+  assert waggle.snapshot(run) == Ok(#(2, 1))
+  let assert Ok(#(3, 1)) = waggle.append_with_id(run, "new", Asked("x"), 1000)
+
+  let assert Ok(contents) = waggle.read_contents(log)
+  assert list.map(contents.events, fn(l) { #(l.id, l.n) })
+    == [#("", 1), #("", 2), #("", 3), #("new", 4)]
+  assert list.length(contents.skipped) == 1
+  let assert Ok(again) = waggle.start(log, #(0, 0), count)
+  assert waggle.snapshot(again) == Ok(#(3, 1))
+}

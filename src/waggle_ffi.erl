@@ -113,8 +113,12 @@ entry(<<?MAGIC, Crc:32, Body/binary>>) ->
             error
     end;
 entry(<<131, _/binary>> = Payload) ->
-    try binary_to_term(Payload) of
-        Term -> {ok, {v2, Term}}
+    %% The term must fill the frame: a frame cut short, followed by the next
+    %% one, can start with a term that decodes from fewer bytes.
+    Size = byte_size(Payload),
+    try binary_to_term(Payload, [used]) of
+        {Term, Size} -> {ok, {v2, Term}};
+        _ -> error
     catch
         _:_ -> error
     end;
