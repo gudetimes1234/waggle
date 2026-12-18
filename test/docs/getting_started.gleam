@@ -135,13 +135,11 @@ pub type Request {
 }
 
 pub fn own_ids(matches, request: Request) {
-  hive.append_with(
+  hive.append_with_id(
     matches,
     "r_2",
     PersonDecided(False),
     event_id: request.id,
-    retries: 10,
-    timeout: 2000,
   )
 }
 
@@ -177,7 +175,7 @@ pub fn timeouts_and_cleanup(run: waggle.Run(Match, Event)) {
       |> waggle.on_cancel(fn() { remove_temp_folder() })
       |> waggle.on_failure(fn(failure) {
         case failure {
-          waggle.TimedOut | waggle.ReplyTimedOut -> ModelFailed("timed out")
+          waggle.TimedOut -> ModelFailed("timed out")
           waggle.Crashed(reason) -> ModelFailed(reason)
         }
       }),

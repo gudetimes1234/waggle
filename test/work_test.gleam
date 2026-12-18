@@ -1,8 +1,7 @@
 import gleam/erlang/process
 import gleam/list
 import waggle.{
-  BranchCrashed, BranchTimedOut, Crashed, NoneAccepted, RaceTimedOut,
-  ReplyTimedOut, TimedOut,
+  BranchCrashed, BranchTimedOut, Crashed, NoneAccepted, RaceTimedOut, TimedOut,
 }
 import waggle/hive
 
@@ -19,7 +18,6 @@ fn new_run() -> waggle.Run(Int, Int) {
 fn background_code(failure: waggle.BackgroundFailure) -> Int {
   case failure {
     TimedOut -> 1000
-    ReplyTimedOut -> 3000
     Crashed(_) -> 2000
   }
 }
@@ -559,4 +557,26 @@ pub fn hive_stop_waits_for_cleanups_test() {
     assert waggle.await(work, 0) == Ok(Nil)
   })
   assert !hive.is_running(bees)
+}
+
+// `is_running` says whether work is still going; once it says no, the
+// result is in the state.
+pub fn is_running_test() {
+  let run = new_run()
+  let work =
+    waggle.background(run, fn() {
+      process.sleep(100)
+      4
+    })
+  assert waggle.is_running(work)
+  let assert Ok(Nil) = waggle.await(work, 1000)
+  assert !waggle.is_running(work)
+  assert waggle.snapshot(run) == Ok(4)
+  let stopped =
+    waggle.background(run, fn() {
+      process.sleep(10_000)
+      1
+    })
+  waggle.stop(stopped)
+  assert !waggle.is_running(stopped)
 }

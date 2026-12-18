@@ -64,9 +64,9 @@ pub fn timeouts() {
   waggle.options()
   |> waggle.on_failure(fn(failure) {
     case failure {
-      waggle.TimedOut -> ChatClosed
+      waggle.WorkerTimedOut -> ChatClosed
       waggle.ReplyTimedOut -> ChatFailed("no answer in 45 s")
-      waggle.Crashed(reason) -> ChatFailed(reason)
+      waggle.WorkerCrashed(reason) -> ChatFailed(reason)
     }
   })
 }

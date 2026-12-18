@@ -106,7 +106,8 @@ it works, the run keeps answering `snapshot`. If it crashes, only its own
 process dies, and nothing is appended.
 
 `background` returns a `Work`: `waggle.await(work, timeout)` waits until it
-is over, and `waggle.stop(work)` stops it and waits for its cleanups.
+is over, `waggle.is_running(work)` says whether it still is, and
+`waggle.stop(work)` stops it and waits for its cleanups.
 
 ## Two models at once
 
@@ -183,16 +184,10 @@ resend it, a queue that may deliver it twice), pass that id, and a repeat is
 dropped even across restarts of the program:
 
 ```gleam
-hive.append_with(
-  matches,
-  "r_2",
-  PersonDecided(False),
-  event_id: request.id,
-  retries: 10,
-  timeout: 2000,
-)
+hive.append_with_id(matches, "r_2", PersonDecided(False), event_id: request.id)
 ```
 
+`hive.append_with` also takes your own retries and timeout for each try, and
 `waggle.append_with_id` does the same for a run you hold. Plain
 `waggle.append` doesn't wait, and an event sent to a run that dies at that
 moment is lost.
@@ -249,7 +244,7 @@ waggle.background_with(
     |> waggle.on_cancel(fn() { remove_temp_folder() })
     |> waggle.on_failure(fn(failure) {
       case failure {
-        waggle.TimedOut | waggle.ReplyTimedOut -> ModelFailed("timed out")
+        waggle.TimedOut -> ModelFailed("timed out")
         waggle.Crashed(reason) -> ModelFailed(reason)
       }
     }),
@@ -257,10 +252,11 @@ waggle.background_with(
 ```
 
 Each kind has its own failure type, so `on_failure` handles only what can
-happen to it: `BackgroundFailure` (`TimedOut`, `Crashed`, and
-`ReplyTimedOut`, which only a [worker](workers.html) can hit), `RaceFailure`
-(`RaceTimedOut`, `NoneAccepted`) and, for each branch of a gather,
-`BranchFailure` (`BranchTimedOut`, `BranchCrashed`).
+happen to it: `BackgroundFailure` (`TimedOut`, `Crashed`), `RaceFailure`
+(`RaceTimedOut`, `NoneAccepted`), for each branch of a gather
+`BranchFailure` (`BranchTimedOut`, `BranchCrashed`), and for a
+[worker](workers.html) `WorkerFailure` (`WorkerTimedOut`, `ReplyTimedOut`,
+`WorkerCrashed`).
 
 `waggle.cancel(run)` stops all of a run's work, and `hive.cancel(matches,
 "r_2")` stops all work for an id, including work started by a run of it that

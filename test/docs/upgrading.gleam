@@ -119,7 +119,7 @@ pub fn failures() {
   waggle.options()
   |> waggle.on_failure(fn(failure) {
     case failure {
-      waggle.TimedOut | waggle.ReplyTimedOut -> ModelFailed("timed out")
+      waggle.TimedOut -> ModelFailed("timed out")
       waggle.Crashed(reason) -> ModelFailed(reason)
     }
   })

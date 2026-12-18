@@ -100,15 +100,16 @@ hold keeps working throughout.
   the clock, and each emit stops it.
 
 When either runs out, the worker is killed, its cleanups run, and the
-`on_failure` event is appended, with `TimedOut` or `ReplyTimedOut`:
+`on_failure` event is appended. A worker's failure type is its own,
+`WorkerFailure`: `WorkerTimedOut`, `ReplyTimedOut` or `WorkerCrashed`:
 
 ```gleam
 waggle.options()
 |> waggle.on_failure(fn(failure) {
   case failure {
-    waggle.TimedOut -> ChatClosed
+    waggle.WorkerTimedOut -> ChatClosed
     waggle.ReplyTimedOut -> ChatFailed("no answer in 45 s")
-    waggle.Crashed(reason) -> ChatFailed(reason)
+    waggle.WorkerCrashed(reason) -> ChatFailed(reason)
   }
 })
 ```

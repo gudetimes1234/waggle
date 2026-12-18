@@ -79,7 +79,7 @@ pub fn apply(state: Match, logged: waggle.Logged(Event)) -> Match {
 A run drops an event whose id it already has, across restarts too, so
 `apply` never sees a repeat: remove `seen` sets from your states. For an
 event that comes with an id of its own (a client's request id), pass it with
-`waggle.append_with_id` or `hive.append_with`.
+`waggle.append_with_id` or `hive.append_with_id`.
 
 ## Logs are opaque
 
@@ -188,8 +188,10 @@ crash, as in 0.2.
 `Ending` is gone. Each kind of work has its own failure type, so `on_failure`
 handles only what can happen to it, and stopped work appends nothing:
 
-- `background_with` and workers: `BackgroundFailure`, which is `TimedOut`,
-  `ReplyTimedOut` (workers only) or `Crashed(reason)`;
+- `background_with`: `BackgroundFailure`, which is `TimedOut` or
+  `Crashed(reason)`;
+- workers (new): `WorkerFailure`, which is `WorkerTimedOut`, `ReplyTimedOut`
+  or `WorkerCrashed(reason)`;
 - `race_with`: `RaceFailure`, which is `RaceTimedOut` or `NoneAccepted`;
 - `gather_with`: `BranchFailure` for each branch, which is `BranchTimedOut`
   or `BranchCrashed(reason)`.
@@ -211,7 +213,7 @@ waggle.options()
 waggle.options()
 |> waggle.on_failure(fn(failure) {
   case failure {
-    waggle.TimedOut | waggle.ReplyTimedOut -> ModelFailed("timed out")
+    waggle.TimedOut -> ModelFailed("timed out")
     waggle.Crashed(reason) -> ModelFailed(reason)
   }
 })

@@ -1,5 +1,5 @@
 import gleam/erlang/process
-import waggle.{Crashed, ReplyTimedOut, TimedOut}
+import waggle.{ReplyTimedOut, WorkerCrashed, WorkerTimedOut}
 import waggle/hive
 import waggle/testing
 
@@ -84,8 +84,8 @@ pub fn reply_timeout_test() {
         |> waggle.on_failure(fn(failure) {
           case failure {
             ReplyTimedOut -> 7000
-            TimedOut -> 8000
-            Crashed(_) -> 9000
+            WorkerTimedOut -> 8000
+            WorkerCrashed(_) -> 9000
           }
         }),
     )
