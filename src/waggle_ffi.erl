@@ -1,6 +1,6 @@
 -module(waggle_ffi).
 -export([write_entry/5, read_entries/1, list_dir/1, decode_term/1,
-         new_id/0, now_ms/0, id_text/1, coerce/1,
+         new_id/0, now_ms/0, monotonic_ms/0, id_text/1, coerce/1,
          put_cleanup_hook/1, get_cleanup_hook/0, run_quietly/1,
          log_to_stderr/0, exit_shutdown/0, shutdown/1, rescue/1]).
 
@@ -164,6 +164,9 @@ alphabet() ->
 
 now_ms() ->
     erlang:system_time(millisecond).
+
+monotonic_ms() ->
+    erlang:monotonic_time(millisecond).
 
 %% A hive id as text: a string as it is, anything else as Gleam prints it.
 id_text(Id) when is_binary(Id) -> Id;

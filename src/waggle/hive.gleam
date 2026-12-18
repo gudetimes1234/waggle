@@ -41,6 +41,7 @@
 
 import gleam/dict.{type Dict}
 import gleam/erlang/process.{type Monitor, type Pid, type Subject}
+import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/otp/actor
@@ -53,7 +54,7 @@ import waggle.{
 import waggle/internal
 
 type Control(state, event) =
-  internal.Control(#(Int, state), Update(state, event))
+  internal.Control(#(Int, state), Update(state, event), Work)
 
 /// How to start a hive. Make one with `new`.
 pub opaque type Config(id, state, event) {
@@ -198,6 +199,8 @@ pub opaque type Hive(id, state, event) {
     supervisor_pid: Pid,
     keeper: Pid,
     logs: fn(id) -> Log(event),
+    init: fn(id) -> state,
+    apply: fn(state, Logged(event)) -> state,
     wake_ms: Int,
     append_ms: Int,
     get_ms: Int,
@@ -224,6 +227,20 @@ type Msg(id, state, event) {
   TrackWork(id, Work, Pid)
   /// The work still running for an id, or for every id.
   Works(Option(id), reply: Subject(List(Work)))
+  /// A projection: attach it to every run, now and from now on.
+  WatchAll(Watcher(id, state, event), reply: Subject(Nil))
+  UnwatchAll(Subject(Update(state, event)))
+  /// The runs awake now.
+  Awake(reply: Subject(List(#(id, Pid, Control(state, event)))))
+}
+
+/// A projection as the registry knows it: `key` identifies it, `tagged`
+/// gets each update with the id it is for.
+type Watcher(id, state, event) {
+  Watcher(
+    key: Subject(Update(state, event)),
+    tagged: Subject(#(id, Update(state, event))),
+  )
 }
 
 type Registry(id, state, event) {
@@ -237,6 +254,8 @@ type Registry(id, state, event) {
     followers: Dict(id, List(Subject(Update(state, event)))),
     /// Work in flight per id, from any run of that id, by watcher pid.
     works: Dict(Pid, #(id, Work)),
+    /// Projections, attached to every run.
+    watchers: List(Watcher(id, state, event)),
   )
 }
 
@@ -320,7 +339,7 @@ fn start_parts(
         process.new_selector()
         |> process.select(self)
         |> process.select_monitors(Down)
-      Registry(dict.new(), Error(Nil), dict.new(), dict.new())
+      Registry(dict.new(), Error(Nil), dict.new(), dict.new(), [])
       |> actor.initialised
       |> actor.selecting(selector)
       |> actor.returning(self)
@@ -377,6 +396,8 @@ fn start_parts(
     supervisor_pid: supervisor.pid,
     keeper:,
     logs: config.logs,
+    init: config.init,
+    apply: config.apply,
     wake_ms: config.wake_ms,
     append_ms: config.append_ms,
     get_ms: config.get_ms,
@@ -696,6 +717,49 @@ fn registry_loop(
       process.send(reply, Nil)
       actor.continue(Registry(..reg, followers:))
     }
+    WatchAll(watcher, reply) -> {
+      case process.subject_owner(watcher.key) {
+        Ok(owner) -> {
+          process.monitor(owner)
+          Nil
+        }
+        Error(Nil) -> Nil
+      }
+      dict.each(reg.entries, fn(id, entry) {
+        case entry {
+          Live(control:, ..) -> attach_watcher(watcher, id, control)
+          Restarting(..) -> Nil
+        }
+      })
+      process.send(reply, Nil)
+      actor.continue(Registry(..reg, watchers: [watcher, ..reg.watchers]))
+    }
+    UnwatchAll(key) -> {
+      dict.each(reg.entries, fn(_, entry) {
+        case entry {
+          Live(run:, ..) -> waggle.unfollow(run, key)
+          Restarting(..) -> Nil
+        }
+      })
+      actor.continue(
+        Registry(
+          ..reg,
+          watchers: list.filter(reg.watchers, fn(w) { w.key != key }),
+        ),
+      )
+    }
+    Awake(reply) -> {
+      let awake =
+        dict.to_list(reg.entries)
+        |> list.filter_map(fn(pair) {
+          case pair.1 {
+            Live(run:, control:, ..) -> Ok(#(pair.0, waggle.pid(run), control))
+            Restarting(..) -> Error(Nil)
+          }
+        })
+      process.send(reply, awake)
+      actor.continue(reg)
+    }
     Unfollow(id, updates) -> {
       case dict.get(reg.entries, id) {
         Ok(Live(run, ..)) -> waggle.unfollow(run, updates)
@@ -742,12 +806,14 @@ fn remove_follower(
   Registry(..reg, followers:)
 }
 
-// Hand the id's lasting subscriptions to a run that has just started. The
+// Hand the id's lasting subscriptions, and every projection, to a run that
+// has just started, and the work earlier runs of the id left running. The
 // registry does this before anyone else learns of the run, so the run gets
 // them before any event from a caller.
 //
 // `announce` is set for a run that replaced a crashed one, which may have
 // applied steps it never sent: the new run sends its state first.
+// Projections always get it: it tells them where the run starts.
 fn attach_followers(
   reg: Registry(id, state, event),
   id: id,
@@ -756,7 +822,28 @@ fn attach_followers(
 ) -> Nil {
   dict.get(reg.followers, id)
   |> result.unwrap([])
-  |> list.each(control.attach(_, announce))
+  |> list.each(fn(updates) {
+    control.attach(updates, process.send(updates, _), announce)
+  })
+  list.each(reg.watchers, attach_watcher(_, id, control))
+  dict.each(reg.works, fn(_, pair) {
+    case pair.0 == id {
+      True -> control.adopt(pair.1)
+      False -> Nil
+    }
+  })
+}
+
+fn attach_watcher(
+  watcher: Watcher(id, state, event),
+  id: id,
+  control: Control(state, event),
+) -> Nil {
+  control.attach(
+    watcher.key,
+    fn(update) { process.send(watcher.tagged, #(id, update)) },
+    True,
+  )
 }
 
 fn wake_run(
@@ -868,7 +955,8 @@ fn went_down(
   case found, down.reason {
     // Not the run we know for any id: an old one, already replaced, a piece
     // of work that ended, or a subscriber that has gone.
-    Error(Nil), _ -> drop_works_of(drop_followers_of(reg, pid), pid)
+    Error(Nil), _ ->
+      drop_works_of(drop_watchers_of(drop_followers_of(reg, pid), pid), pid)
     // Stopped for idleness. The supervisor leaves it stopped.
     Ok(#(id, _)), process.Normal ->
       Registry(..reg, entries: dict.delete(reg.entries, id))
@@ -891,6 +979,18 @@ fn drop_followers_of(
   Registry(..reg, followers:)
 }
 
+fn drop_watchers_of(
+  reg: Registry(id, state, event),
+  pid: Result(Pid, Nil),
+) -> Registry(id, state, event) {
+  Registry(
+    ..reg,
+    watchers: list.filter(reg.watchers, fn(w) {
+      process.subject_owner(w.key) != pid
+    }),
+  )
+}
+
 fn drop_works_of(
   reg: Registry(id, state, event),
   pid: Result(Pid, Nil),
@@ -908,3 +1008,390 @@ fn set(
 ) -> Registry(id, state, event) {
   Registry(..reg, entries: dict.insert(reg.entries, id, entry))
 }
+
+// ---------------------------------------------------------------- projections
+
+/// A process that folds every event of every id in a hive into one value of
+/// your own, such as an index or a table of totals. Start one with
+/// `project`.
+pub opaque type Projection(acc) {
+  Projection(requests: Subject(ProjectionMsg(acc)), pid: Pid, hive: Pid)
+}
+
+type ProjectionMsg(acc) {
+  CaughtUp(reply: Subject(Result(acc, RunError)), deadline: Int)
+  StopProjecting(reply: Subject(Nil))
+}
+
+type Projector(id, state, event, acc) {
+  Projector(
+    hive: Hive(id, state, event),
+    handle: fn(acc, id, Logged(event), state) -> acc,
+    acc: acc,
+    /// Per id, the `n` of the last event handled (or passed over).
+    at: Dict(id, Int),
+    /// Ids whose log couldn't be read when it had to be: the `n` the
+    /// projection must reach for each, and why the read failed.
+    unread: Dict(id, #(Int, LogError)),
+    watcher: Watcher(id, state, event),
+  )
+}
+
+type Projecting(id, state, event, acc) {
+  Request(ProjectionMsg(acc))
+  Got(#(id, Update(state, event)))
+  HiveDown
+}
+
+/// Fold every event of every id into one value, now and from now on.
+///
+/// On start it reads the log of each id `ids` returns (without waking any
+/// run) and calls `handle` for each event in it, oldest first. Then it
+/// follows every run of the hive, the ones awake now and every one woken
+/// later, new ids included, and calls `handle` for each event they apply.
+/// `handle` gets the value so far, the id, the event in its envelope and
+/// the run's state after it, and returns the new value.
+///
+/// For each id, `handle` sees every event once, in the order of the log:
+/// no gaps and no repeats, across crashes, restarts and idle stops. When a
+/// run is replaced after a crash, the projection reads the events the
+/// crashed run applied but never sent from the log, with the states a
+/// replay gives. Events of different ids are not ordered with each other.
+///
+/// `ids` lists the logs that exist: `fn() { disk.ids(dir) }` for
+/// `disk.logs(dir)`. An id it leaves out is still picked up, whole, the
+/// first time its run wakes. For memory logs, pass the ids you know of, or
+/// `fn() { Ok([]) }`.
+///
+/// `handle` runs in the projection's own process, one event at a time, so
+/// it can write files or send messages without locking. It must not call
+/// the hive for an id and wait on the projection. The projection is linked
+/// to the process that starts it, so a `handle` that crashes takes that
+/// process down too; it stops by itself when the hive stops.
+///
+/// ```gleam
+/// // The total of every match, kept up to date.
+/// let assert Ok(totals) =
+///   hive.project(
+///     bees,
+///     ids: fn() { disk.ids("runs") },
+///     init: dict.new(),
+///     handle: fn(totals, id, _logged, state) { dict.insert(totals, id, state) },
+///   )
+/// let assert Ok(_) = hive.append(bees, "match-42", 5)
+/// hive.caught_up(totals, 1000)
+/// // -> Ok(dict.from_list([#("match-42", 5), ..]))
+/// ```
+pub fn project(
+  hive: Hive(id, state, event),
+  ids ids: fn() -> Result(List(id), LogError),
+  init init: acc,
+  handle handle: fn(acc, id, Logged(event), state) -> acc,
+) -> Result(Projection(acc), RunError) {
+  // Listing before the projection is attached is safe: a log made after
+  // the listing belongs to a run that is attached when it starts.
+  use known <- result.try(ids() |> result.map_error(waggle.LogFailed))
+  let handoff = process.new_subject()
+  let pid =
+    process.spawn(fn() {
+      let requests = process.new_subject()
+      let watcher =
+        Watcher(key: process.new_subject(), tagged: process.new_subject())
+      // Attached to every run first, then the logs read: an event applied
+      // in between is in the log or comes as an update, maybe both, and the
+      // `n` sorts that out.
+      let registered =
+        call_registry(hive.registry, hive.registry_pid, hive.wake_ms, WatchAll(
+          watcher,
+          _,
+        ))
+      process.send(handoff, result.replace(registered, requests))
+      case registered {
+        Error(_) -> Nil
+        Ok(Nil) -> {
+          let hive_down = process.monitor(hive.registry_pid)
+          let projector =
+            Projector(
+              hive:,
+              handle:,
+              acc: init,
+              at: dict.new(),
+              unread: dict.new(),
+              watcher:,
+            )
+            |> list.fold(known, _, fn(projector, id) {
+              catch_up(projector, id, None)
+            })
+          let selector =
+            process.new_selector()
+            |> process.select_map(requests, Request)
+            |> process.select_map(watcher.tagged, Got)
+            |> process.select_specific_monitor(hive_down, fn(_) { HiveDown })
+          projector_loop(projector, selector)
+        }
+      }
+    })
+  let monitor = process.monitor(pid)
+  let started =
+    process.new_selector()
+    |> process.select(handoff)
+    |> process.select_specific_monitor(monitor, fn(down) {
+      Error(waggle.StartFailed(
+        "the projection crashed while starting: " <> describe_down(down),
+      ))
+    })
+    |> process.selector_receive(hive.wake_ms + 1000)
+  process.demonitor_process(monitor)
+  case started {
+    Ok(Ok(requests)) -> Ok(Projection(requests:, pid:, hive: hive.registry_pid))
+    Ok(Error(error)) -> Error(error)
+    Error(Nil) -> Error(waggle.NoReply)
+  }
+}
+
+/// Wait until the projection has handled every event that any run of the
+/// hive applied before this call, its first reading of the logs included,
+/// and return its value. A flush: after `hive.append` returns, a
+/// `caught_up` sees the event.
+///
+/// - `Error(NoReply)`: not caught up within `timeout` ms.
+/// - `Error(LogFailed(_))`: a log the projection had to read couldn't be
+///   read; it tries again on the next call.
+/// - `Error(HiveStopped)`: the hive, and so the projection, has stopped.
+/// - `Error(RunDown(_))`: the projection stopped or crashed.
+pub fn caught_up(
+  projection: Projection(acc),
+  timeout: Int,
+) -> Result(acc, RunError) {
+  let reply = process.new_subject()
+  let monitor = process.monitor(projection.pid)
+  process.send(projection.requests, CaughtUp(reply, monotonic_ms() + timeout))
+  let answer =
+    process.new_selector()
+    |> process.select(reply)
+    |> process.select_specific_monitor(monitor, fn(down) {
+      case process.is_alive(projection.hive) {
+        True -> Error(waggle.RunDown(describe_down(down)))
+        False -> Error(waggle.HiveStopped)
+      }
+    })
+    |> process.selector_receive(timeout + 1000)
+  process.demonitor_process(monitor)
+  case answer {
+    Ok(answer) -> answer
+    Error(Nil) -> Error(waggle.NoReply)
+  }
+}
+
+/// Stop the projection. It stops getting updates; its value is gone.
+pub fn stop_projection(projection: Projection(acc)) -> Nil {
+  let reply = process.new_subject()
+  let monitor = process.monitor(projection.pid)
+  process.send(projection.requests, StopProjecting(reply))
+  let _ =
+    process.new_selector()
+    |> process.select_specific_monitor(monitor, fn(_) { Nil })
+    |> process.selector_receive(5000)
+  process.demonitor_process(monitor)
+}
+
+fn projector_loop(
+  projector: Projector(id, state, event, acc),
+  selector: process.Selector(Projecting(id, state, event, acc)),
+) -> Nil {
+  case process.selector_receive_forever(selector) {
+    Got(#(id, update)) -> projector_loop(take(projector, id, update), selector)
+    Request(CaughtUp(reply, deadline)) -> {
+      let #(projector, answer) = catch_up_all(projector, deadline)
+      process.send(reply, answer)
+      projector_loop(projector, selector)
+    }
+    Request(StopProjecting(reply)) -> {
+      process.send(projector.hive.registry, UnwatchAll(projector.watcher.key))
+      process.send(reply, Nil)
+    }
+    HiveDown -> Nil
+  }
+}
+
+fn at(projector: Projector(id, state, event, acc), id: id) -> Int {
+  dict.get(projector.at, id) |> result.unwrap(0)
+}
+
+// One update from a run.
+fn take(
+  projector: Projector(id, state, event, acc),
+  id: id,
+  update: Update(state, event),
+) -> Projector(id, state, event, acc) {
+  case update, dict.has_key(projector.unread, id) {
+    // The run's starting point. Beyond what was handled: a crashed run
+    // applied events it never sent (or this id is new to the projection),
+    // so they are read from the log.
+    waggle.Current(n:, ..), _ ->
+      case n > at(projector, id) {
+        True -> catch_up(projector, id, Some(n))
+        False -> projector
+      }
+    // The log couldn't be read last time: read it now, up to this event.
+    waggle.Applied(logged:, ..), True -> catch_up(projector, id, Some(logged.n))
+    waggle.Applied(logged:, state:), False ->
+      case logged.n > at(projector, id) {
+        True ->
+          Projector(
+            ..projector,
+            acc: projector.handle(projector.acc, id, logged, state),
+            at: dict.insert(projector.at, id, logged.n),
+          )
+        // Seen already: from the log, or from the run before this one.
+        False -> projector
+      }
+  }
+}
+
+// Handle the events of `id`'s log after the last one handled, up to `upto`
+// (all of them for `None`), with the states a replay gives.
+fn catch_up(
+  projector: Projector(id, state, event, acc),
+  id: id,
+  upto: Option(Int),
+) -> Projector(id, state, event, acc) {
+  let from = at(projector, id)
+  case waggle.read(projector.hive.logs(id)) {
+    Error(error) -> {
+      let target = case upto, dict.get(projector.unread, id) {
+        Some(n), Ok(#(m, _)) -> int.max(n, m)
+        Some(n), Error(Nil) -> n
+        None, Ok(#(m, _)) -> m
+        None, Error(Nil) -> from
+      }
+      Projector(
+        ..projector,
+        unread: dict.insert(projector.unread, id, #(target, error)),
+      )
+    }
+    Ok(events) -> {
+      let upto = case upto, dict.get(projector.unread, id) {
+        Some(n), Ok(#(m, _)) -> Some(int.max(n, m))
+        _, _ -> upto
+      }
+      let #(acc, last) =
+        waggle.steps_logged(
+          events,
+          projector.hive.init(id),
+          projector.hive.apply,
+        )
+        |> list.fold(#(projector.acc, from), fn(acc, step) {
+          let #(logged, state) = step
+          let wanted = case upto {
+            Some(n) -> logged.n <= n
+            None -> True
+          }
+          case logged.n > from && wanted {
+            True -> #(
+              projector.handle(acc.0, id, logged, state),
+              int.max(acc.1, logged.n),
+            )
+            False -> acc
+          }
+        })
+      let last = case upto {
+        Some(n) -> int.max(last, n)
+        None -> last
+      }
+      Projector(
+        ..projector,
+        acc:,
+        at: dict.insert(projector.at, id, last),
+        unread: dict.delete(projector.unread, id),
+      )
+    }
+  }
+}
+
+// The flush: read again the logs that failed, ask every awake run how far
+// it is, and take updates until the projection is that far for each.
+fn catch_up_all(
+  projector: Projector(id, state, event, acc),
+  deadline: Int,
+) -> #(Projector(id, state, event, acc), Result(acc, RunError)) {
+  let projector =
+    dict.fold(projector.unread, projector, fn(projector, id, pair) {
+      catch_up(projector, id, Some(pair.0))
+    })
+  let awake =
+    call_registry(
+      projector.hive.registry,
+      projector.hive.registry_pid,
+      int.max(0, deadline - monotonic_ms()),
+      Awake,
+    )
+    |> result.unwrap([])
+  // Each run answers after it has sent every update before the answer, and
+  // updates from one process arrive in order: once a run has answered, its
+  // updates up to that `n` are in the mailbox.
+  let asked =
+    list.map(awake, fn(entry) {
+      let #(id, pid, control) = entry
+      let reply = process.new_subject()
+      let monitor = process.monitor(pid)
+      control.ask(reply)
+      #(id, reply, monitor)
+    })
+  let targets =
+    list.filter_map(asked, fn(entry) {
+      let #(id, reply, monitor) = entry
+      let answer =
+        process.new_selector()
+        |> process.select_map(reply, fn(snapshot) { Ok(snapshot.0) })
+        // Gone: a run that replaced it sends its own starting point.
+        |> process.select_specific_monitor(monitor, fn(_) { Error(Nil) })
+        |> process.selector_receive(int.max(0, deadline - monotonic_ms()))
+      process.demonitor_process(monitor)
+      case answer {
+        Ok(Ok(n)) -> Ok(#(id, n))
+        _ -> Error(Nil)
+      }
+    })
+  let projector = take_until(projector, targets, deadline)
+  let behind =
+    list.any(targets, fn(target) {
+      at(projector, target.0) < target.1
+      && !dict.has_key(projector.unread, target.0)
+    })
+  let answer = case dict.values(projector.unread), behind {
+    [#(_, error), ..], _ -> Error(waggle.LogFailed(error))
+    [], True -> Error(waggle.NoReply)
+    [], False -> Ok(projector.acc)
+  }
+  #(projector, answer)
+}
+
+fn take_until(
+  projector: Projector(id, state, event, acc),
+  targets: List(#(id, Int)),
+  deadline: Int,
+) -> Projector(id, state, event, acc) {
+  let behind =
+    list.any(targets, fn(target) {
+      at(projector, target.0) < target.1
+      && !dict.has_key(projector.unread, target.0)
+    })
+  case behind {
+    False -> projector
+    True ->
+      case
+        process.receive(
+          projector.watcher.tagged,
+          int.max(0, deadline - monotonic_ms()),
+        )
+      {
+        Ok(#(id, update)) ->
+          take_until(take(projector, id, update), targets, deadline)
+        Error(Nil) -> projector
+      }
+  }
+}
+
+@external(erlang, "waggle_ffi", "monotonic_ms")
+fn monotonic_ms() -> Int

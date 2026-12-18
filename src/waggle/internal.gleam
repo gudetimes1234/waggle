@@ -22,12 +22,18 @@ pub type Hooks(run, control, work, error) {
 }
 
 /// What `waggle/hive` can do to a run that no one else can.
-pub type Control(snapshot, update) {
+pub type Control(snapshot, update, work) {
   Control(
     /// Ask for the state, replying to the subject.
     ask: fn(Subject(snapshot)) -> Nil,
-    /// Attach a follower without waiting. With `announce`, the run sends it
-    /// a `Current` first.
-    attach: fn(Subject(update), Bool) -> Nil,
+    /// Attach a follower without waiting. The subject identifies it (a
+    /// second attach with the same subject replaces the first) and its owner
+    /// is watched; `send` delivers each update. With `announce`, the run
+    /// sends it a `Current` first.
+    attach: fn(Subject(update), fn(update) -> Nil, Bool) -> Nil,
+    /// Count this work as the run's own, as if the run had started it: it
+    /// keeps the run from stopping for idleness and `waggle.cancel` reaches
+    /// it. For work started by an earlier run of the same id.
+    adopt: fn(work) -> Nil,
   )
 }

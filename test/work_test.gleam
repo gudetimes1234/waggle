@@ -1,7 +1,8 @@
 import gleam/erlang/process
 import gleam/list
 import waggle.{
-  BranchCrashed, BranchTimedOut, Crashed, NoneAccepted, RaceTimedOut, TimedOut,
+  BranchCrashed, BranchTimedOut, Crashed, NoneAccepted, RaceTimedOut,
+  ReplyTimedOut, TimedOut,
 }
 import waggle/hive
 
@@ -18,6 +19,7 @@ fn new_run() -> waggle.Run(Int, Int) {
 fn background_code(failure: waggle.BackgroundFailure) -> Int {
   case failure {
     TimedOut -> 1000
+    ReplyTimedOut -> 3000
     Crashed(_) -> 2000
   }
 }
@@ -450,7 +452,7 @@ pub fn background_result_reaches_the_restarted_run_test() {
 }
 
 // `hive.cancel` reaches work started by an earlier run of the id: the run
-// that started it crashed, and `waggle.cancel` on the new run can't see it.
+// that started it crashed; the run that replaced it takes the work over.
 pub fn hive_cancel_reaches_earlier_work_test() {
   let assert Ok(logs) = waggle.start_logs()
   let assert Ok(bees) = hive.new(logs, fn(_) { 0 }, sum) |> hive.start
@@ -474,14 +476,28 @@ pub fn hive_cancel_reaches_earlier_work_test() {
   let assert Ok(second) = hive.wake(bees, "a")
   assert waggle.pid(second) != waggle.pid(first)
 
-  // The new run doesn't know the work.
+  // The new run has taken the work over: cancelling it reaches the work.
   waggle.cancel(second)
-  assert waggle.await(work, 50) == Error(Nil)
-
-  // The hive does, and waits for its cleanups.
-  hive.cancel(bees, "a")
+  assert waggle.await(work, 2000) == Ok(Nil)
   assert process.receive(cleaned, 0) == Ok("deferred")
   assert process.receive(cleaned, 0) == Ok("on_cancel")
+
+  // `hive.cancel` reaches work whose run crashed, without waking the id.
+  let work =
+    waggle.background_with(
+      second,
+      fn() {
+        waggle.defer_cleanup(fn() { process.send(cleaned, "deferred") })
+        process.send(started, Nil)
+        process.sleep(10_000)
+        5
+      },
+      waggle.options(),
+    )
+  let assert Ok(Nil) = process.receive(started, 1000)
+  process.kill(waggle.pid(second))
+  hive.cancel(bees, "a")
+  assert process.receive(cleaned, 0) == Ok("deferred")
   assert waggle.await(work, 0) == Ok(Nil)
   assert hive.get(bees, "a") == Ok(0)
 }

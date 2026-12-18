@@ -468,7 +468,7 @@ type RunMsg(state, event) {
   /// `reply` set: answer with the state, atomically with attaching. `reply`
   /// unset: send the follower a `Current` if `announce` is set.
   Follow(
-    Subject(Update(state, event)),
+    Follower(state, event),
     reply: Option(Subject(#(Int, state))),
     announce: Bool,
   )
@@ -476,6 +476,20 @@ type RunMsg(state, event) {
   Track(Work)
   CancelAll
   Idle(seen: Int)
+}
+
+/// Someone who gets the run's updates. `key` identifies the follower and its
+/// owner; `send` delivers an update (to `key`, or for `waggle/hive`
+/// projections, to a subject that also says which id it came from).
+type Follower(state, event) {
+  Follower(
+    key: Subject(Update(state, event)),
+    send: fn(Update(state, event)) -> Nil,
+  )
+}
+
+fn plain(subject: Subject(Update(state, event))) -> Follower(state, event) {
+  Follower(key: subject, send: process.send(subject, _))
 }
 
 type RunState(state, event) {
@@ -488,7 +502,7 @@ type RunState(state, event) {
     /// Every id in the log, so a repeat is dropped.
     ids: Set(String),
     works: List(Work),
-    followers: List(Subject(Update(state, event))),
+    followers: List(Follower(state, event)),
     idle_ms: Option(Int),
     seen: Int,
   )
@@ -572,12 +586,15 @@ pub fn start_run(
   apply: fn(state, Logged(event)) -> state,
   hooks: internal.Hooks(
     Run(state, event),
-    internal.Control(#(Int, state), Update(state, event)),
+    internal.Control(#(Int, state), Update(state, event), Work),
     Work,
     RunError,
   ),
 ) -> actor.StartResult(
-  #(Run(state, event), internal.Control(#(Int, state), Update(state, event))),
+  #(
+    Run(state, event),
+    internal.Control(#(Int, state), Update(state, event), Work),
+  ),
 ) {
   actor.new_with_initialiser(10_000, fn(self) {
     // The replay runs inside the new process, so a supervisor restarting it
@@ -593,9 +610,10 @@ pub fn start_run(
     let control =
       internal.Control(
         ask: fn(reply) { process.send(self, Snapshot(reply)) },
-        attach: fn(updates, announce) {
-          process.send(self, Follow(updates, None, announce))
+        attach: fn(key, send, announce) {
+          process.send(self, Follow(Follower(key:, send:), None, announce))
         },
+        adopt: fn(work) { process.send(self, Track(work)) },
       )
     hooks.on_start(run, control)
     let st =
@@ -722,20 +740,25 @@ fn handle(
       // can fall between the state it gets and the first `Applied`.
       case reply, announce {
         Some(reply), _ -> process.send(reply, #(st.n, st.state))
-        None, True -> process.send(follower, Current(st.n, st.state))
+        None, True -> follower.send(Current(st.n, st.state))
         None, False -> Nil
       }
       let others =
-        list.filter(st.followers, fn(f) { f != follower && owner_alive(f) })
+        list.filter(st.followers, fn(f) {
+          f.key != follower.key && owner_alive(f.key)
+        })
       RunState(..st, followers: [follower, ..others])
     }
-    Unfollow(follower) ->
+    Unfollow(key) ->
       RunState(
         ..st,
-        followers: list.filter(st.followers, fn(f) { f != follower }),
+        followers: list.filter(st.followers, fn(f) { f.key != key }),
       )
     Track(work) ->
-      RunState(..st, works: [work, ..list.filter(st.works, is_running)])
+      RunState(..st, works: [
+        work,
+        ..list.filter(st.works, fn(w) { w != work && is_running(w) })
+      ])
     CancelAll -> {
       list.each(st.works, ask_to_stop)
       RunState(..st, works: [])
@@ -759,7 +782,7 @@ fn fold_in(
         Error(error) -> #(st, Error(LogFailed(error)))
         Ok(Nil) -> {
           let state = st.apply(st.state, logged)
-          list.each(st.followers, process.send(_, Applied(logged, state)))
+          list.each(st.followers, fn(f) { f.send(Applied(logged, state)) })
           let st =
             RunState(..st, state:, n: logged.n, ids: remember(st.ids, id))
           #(st, Ok(state))
@@ -956,7 +979,9 @@ pub fn follow_into(
   updates: Subject(Update(state, event)),
   timeout: Int,
 ) -> Result(#(Int, state), RunError) {
-  call_run(run, timeout, fn(reply) { Follow(updates, Some(reply), False) })
+  call_run(run, timeout, fn(reply) {
+    Follow(plain(updates), Some(reply), False)
+  })
 }
 
 /// Stop sending updates to `updates`. Updates already sent stay in the
@@ -985,10 +1010,12 @@ pub opaque type Work {
   Work(pid: Pid)
 }
 
-/// How `background_with` work ended without a result.
+/// How `background_with` or `start_worker` work ended without a result.
 pub type BackgroundFailure {
   /// The timeout set with `timeout` ran out.
   TimedOut
+  /// A worker didn't answer a message within `reply_timeout`.
+  ReplyTimedOut
   /// The work crashed, or was killed by something other than waggle.
   Crashed(reason: String)
 }
@@ -1015,6 +1042,7 @@ pub type BranchFailure {
 pub opaque type Options(event, failure) {
   Options(
     timeout: Option(Int),
+    reply_timeout: Option(Int),
     on_cancel: fn() -> Nil,
     on_failure: Option(fn(failure) -> event),
   )
@@ -1022,7 +1050,12 @@ pub opaque type Options(event, failure) {
 
 /// No timeout, no cleanup, and nothing appended when the work fails.
 pub fn options() -> Options(event, failure) {
-  Options(timeout: None, on_cancel: fn() { Nil }, on_failure: None)
+  Options(
+    timeout: None,
+    reply_timeout: None,
+    on_cancel: fn() { Nil },
+    on_failure: None,
+  )
 }
 
 /// Give up after `ms`: the work is killed, its cleanups run, and the
@@ -1033,6 +1066,29 @@ pub fn timeout(
   ms: Int,
 ) -> Options(event, failure) {
   Options(..options, timeout: Some(ms))
+}
+
+/// For `start_worker`: once a message is sent to the worker, it has `ms` to
+/// answer by emitting an event (or by finishing). If it doesn't, it is
+/// killed as with `timeout`: its cleanups run, and the `on_failure` event,
+/// if any, is appended with `ReplyTimedOut`.
+///
+/// The clock starts with a message sent while none is waiting, and stops at
+/// the next event the worker emits; messages sent meanwhile don't restart
+/// it. A worker waiting for its next message is never timed out by this:
+/// `timeout` limits its whole life. Use it for a turn-based worker (a chat
+/// with a model) where each turn must get an answer.
+///
+/// ```gleam
+/// waggle.options()
+/// |> waggle.timeout(3_600_000)
+/// |> waggle.reply_timeout(45_000)
+/// ```
+pub fn reply_timeout(
+  options: Options(event, BackgroundFailure),
+  ms: Int,
+) -> Options(event, BackgroundFailure) {
+  Options(..options, reply_timeout: Some(ms))
 }
 
 /// Run `cleanup` after the work is stopped (`stop`, `cancel`,
@@ -1159,14 +1215,24 @@ fn ask_to_stop(work: Work) -> Nil {
   process.send_abnormal_exit(work.pid, "stop")
 }
 
-/// How long a watcher waits for the run to confirm a result.
+/// How long a watcher waits for the run to confirm a result, per try.
 const confirm_ms = 5000
 
-type Watched(event) {
+/// How many times a result or an emitted event is tried on a `waggle/hive`
+/// run that died or didn't answer, under the same id.
+const confirm_tries = 4
+
+type Watched(event, msg) {
   Finished(Pid, event)
   AddCleanup(Pid, fn() -> Nil)
   Exited(process.ExitMessage)
   OutOfTime
+  /// A message for a worker, sent to its inbox, to pass on.
+  Forward(msg)
+  /// The worker emitted an event.
+  Emitted
+  /// A reply timer ran out; the number says which one.
+  ReplyOutOfTime(Int)
 }
 
 // Start a watcher, which traps exits, and tell the run (and its hive) about
@@ -1202,7 +1268,7 @@ fn watch_selector(
   results: Subject(#(Pid, event)),
   cleanups: Subject(#(Pid, fn() -> Nil)),
   timeout: Option(Int),
-) -> process.Selector(Watched(event)) {
+) -> process.Selector(Watched(event, msg)) {
   let selector =
     process.new_selector()
     |> process.select_map(results, fn(pair) { Finished(pair.0, pair.1) })
@@ -1218,11 +1284,26 @@ fn watch_selector(
   }
 }
 
-// Append under a new id, confirmed; for a hive run, retried once on the run
-// that replaced a dead one.
-fn confirm(run: Run(state, event), event: event) -> Nil {
-  let _ = append_with_id(run, new_id(), event, confirm_ms)
-  Nil
+// Append under a new id, confirmed. For a hive run, a try that finds the run
+// dead or silent is tried again on the run that replaced it, under the same
+// id, so it counts once.
+fn confirm(run: Run(state, event), event: event) -> Result(state, RunError) {
+  deliver(run, new_id(), event, confirm_tries)
+}
+
+fn deliver(
+  run: Run(state, event),
+  id: String,
+  event: event,
+  tries: Int,
+) -> Result(state, RunError) {
+  case append_with_id(run, id, event, confirm_ms), run.rewake {
+    Error(RunDown(_)), Some(_) | Error(NoReply), Some(_) if tries > 1 -> {
+      process.sleep(10)
+      deliver(run, id, event, tries - 1)
+    }
+    answer, _ -> answer
+  }
 }
 
 fn fail(
@@ -1231,7 +1312,10 @@ fn fail(
   failure: failure,
 ) -> Nil {
   case options.on_failure {
-    Some(failed) -> confirm(run, failed(failure))
+    Some(failed) -> {
+      let _ = confirm(run, failed(failure))
+      Nil
+    }
     None -> Nil
   }
 }
@@ -1268,7 +1352,7 @@ pub fn background(run: Run(state, event), work: fn() -> event) -> Work {
 ///     |> waggle.on_cancel(fn() { remove_temp_folder() })
 ///     |> waggle.on_failure(fn(failure) {
 ///       case failure {
-///         waggle.TimedOut -> ModelFailed("timed out")
+///         waggle.TimedOut | waggle.ReplyTimedOut -> ModelFailed("timed out")
 ///         waggle.Crashed(reason) -> ModelFailed(reason)
 ///       }
 ///     }),
@@ -1284,50 +1368,223 @@ pub fn background_with(
   let cleanups = process.new_subject()
   let worker = spawn_worker(results, cleanups, work)
   let selector = watch_selector(results, cleanups, options.timeout)
-  watch_background(run, worker, selector, cleanups, [], options)
+  watch_background(Bg(
+    run:,
+    worker:,
+    selector:,
+    cleanups:,
+    deferred: [],
+    options:,
+    inbox: None,
+    reply_timer: process.new_subject(),
+    armed: None,
+  ))
 }
 
-fn watch_background(
+/// Work that takes messages while it runs: started by `start_worker`, sent
+/// messages with `send`, stopped with `stop(work(worker))`.
+pub opaque type Worker(msg) {
+  Worker(work: Work, inbox: Subject(msg))
+}
+
+/// Start long-lived work that takes messages, such as a chat with a model
+/// CLI that stays open across turns. `work` gets two things:
+///
+/// - `inbox`: the subject the messages sent with `send` arrive on, in the
+///   order they were sent. It belongs to the work's process, so use it with
+///   `process.receive` or in a `process.Selector` with other things the work
+///   waits on (`waggle/process` output, timers).
+/// - `emit`: append an event now, before the work is over, such as each
+///   reply in a chat. It is confirmed like the final result: it returns once
+///   the event is in the log and the state, with the state after it, and for
+///   a `waggle/hive` run it carries on to the run that replaced one that
+///   crashed. Events emitted by one worker reach the run in the order it
+///   emitted them, and before its final result.
+///
+/// Whatever `work` returns is appended when it ends, as for
+/// `background_with`, with the same options: `timeout` for its whole life,
+/// `reply_timeout` for each message, `on_cancel`, `on_failure`. `defer_cleanup`
+/// works inside it.
+///
+/// The worker outlives the run that started it: if a `waggle/hive` run
+/// crashes and is replaced, the worker keeps going, its `emit` and its
+/// result go to the new run, and the new run counts it as its own (so it
+/// doesn't stop for idleness while the worker is busy, and `waggle.cancel`
+/// on it reaches the worker). Stop one worker with `stop(work(worker))`,
+/// every piece of work of an id with `hive.cancel`.
+///
+/// ```gleam
+/// let coach =
+///   waggle.start_worker(
+///     run,
+///     fn(turns, emit) { coach_loop(turns, emit) },
+///     waggle.options() |> waggle.reply_timeout(45_000),
+///   )
+/// waggle.send(coach, Turn("How do I start?"))
+/// // later
+/// waggle.stop(waggle.work(coach))
+/// ```
+pub fn start_worker(
   run: Run(state, event),
-  worker: Pid,
-  selector: process.Selector(Watched(event)),
-  cleanups: Subject(#(Pid, fn() -> Nil)),
-  deferred: List(#(Pid, fn() -> Nil)),
+  work: fn(Subject(msg), fn(event) -> Result(state, RunError)) -> event,
   options: Options(event, BackgroundFailure),
-) -> Nil {
-  case process.selector_receive_forever(selector) {
-    Finished(_, event) -> confirm(run, event)
-    AddCleanup(pid, cleanup) ->
-      watch_background(
-        run,
-        worker,
-        selector,
-        cleanups,
-        [#(pid, cleanup), ..deferred],
-        options,
-      )
-    OutOfTime -> {
-      kill_workers([worker], cleanups, deferred)
-      run_quietly(options.on_cancel)
-      fail(run, options, TimedOut)
+) -> Worker(msg) {
+  let handoff = process.new_subject()
+  let watching =
+    start_work(run, fn() {
+      // The watcher takes the messages and passes them on, so it sees each
+      // one before the worker can answer it: that is what the reply timer
+      // needs. Handing the inbox over is the first thing it does.
+      let inbox = process.new_subject()
+      process.send(handoff, inbox)
+      let results = process.new_subject()
+      let cleanups = process.new_subject()
+      let emitted = process.new_subject()
+      let inboxes = process.new_subject()
+      let worker =
+        spawn_worker(results, cleanups, fn() {
+          let own = process.new_subject()
+          process.send(inboxes, own)
+          work(own, fn(event) {
+            let answer = confirm(run, event)
+            process.send(emitted, Nil)
+            answer
+          })
+        })
+      case process.receive(inboxes, 5000) {
+        Error(Nil) -> process.kill(worker)
+        Ok(own) -> {
+          let reply_timer = process.new_subject()
+          let selector =
+            watch_selector(results, cleanups, options.timeout)
+            |> process.select_map(inbox, Forward)
+            |> process.select_map(emitted, fn(_) { Emitted })
+            |> process.select_map(reply_timer, ReplyOutOfTime)
+          watch_background(Bg(
+            run:,
+            worker:,
+            selector:,
+            cleanups:,
+            deferred: [],
+            options:,
+            inbox: Some(own),
+            reply_timer:,
+            armed: None,
+          ))
+        }
+      }
+    })
+  let monitor = process.monitor(watching.pid)
+  let inbox =
+    process.new_selector()
+    |> process.select(handoff)
+    |> process.select_specific_monitor(monitor, fn(_) { gone_subject() })
+    |> process.selector_receive_forever
+  process.demonitor_process(monitor)
+  Worker(work: watching, inbox:)
+}
+
+// A subject whose owner has already ended: messages sent to it go nowhere.
+// For a worker whose watcher was killed before it could hand over its
+// inbox.
+fn gone_subject() -> Subject(msg) {
+  let back = process.new_subject()
+  let pid =
+    process.spawn_unlinked(fn() { process.send(back, process.new_subject()) })
+  let assert Ok(subject) = process.receive(back, 5000)
+  let _ = pid
+  subject
+}
+
+/// Send `msg` to the worker. It arrives on the worker's inbox, after every
+/// message sent before it. A worker that has ended drops it.
+pub fn send(worker: Worker(msg), msg: msg) -> Nil {
+  process.send(worker.inbox, msg)
+}
+
+/// The worker's inbox as a plain subject, for code that sends with
+/// `process.send`. The same as `send`.
+pub fn inbox(worker: Worker(msg)) -> Subject(msg) {
+  worker.inbox
+}
+
+/// The worker as `Work`: to `stop` it, `await` it or keep it in a list with
+/// other work.
+pub fn work(worker: Worker(msg)) -> Work {
+  worker.work
+}
+
+// What the watcher of `background_with` or `start_worker` work keeps.
+type Bg(state, event, msg) {
+  Bg(
+    run: Run(state, event),
+    worker: Pid,
+    selector: process.Selector(Watched(event, msg)),
+    cleanups: Subject(#(Pid, fn() -> Nil)),
+    deferred: List(#(Pid, fn() -> Nil)),
+    options: Options(event, BackgroundFailure),
+    /// A worker's own inbox, where messages are passed on to.
+    inbox: Option(Subject(msg)),
+    reply_timer: Subject(Int),
+    /// The reply timer running, by number; none while no message waits.
+    armed: Option(Int),
+  )
+}
+
+fn watch_background(bg: Bg(state, event, msg)) -> Nil {
+  case process.selector_receive_forever(bg.selector) {
+    Finished(_, event) -> {
+      let _ = confirm(bg.run, event)
+      Nil
     }
-    Exited(process.ExitMessage(pid:, reason:)) if pid == worker ->
+    AddCleanup(pid, cleanup) ->
+      watch_background(Bg(..bg, deferred: [#(pid, cleanup), ..bg.deferred]))
+    Forward(msg) -> {
+      case bg.inbox {
+        Some(inbox) -> process.send(inbox, msg)
+        None -> Nil
+      }
+      watch_background(case bg.armed, bg.options.reply_timeout {
+        None, Some(ms) -> {
+          let number = unique()
+          process.send_after(bg.reply_timer, ms, number)
+          Bg(..bg, armed: Some(number))
+        }
+        _, _ -> bg
+      })
+    }
+    Emitted -> watch_background(Bg(..bg, armed: None))
+    ReplyOutOfTime(number) if bg.armed == Some(number) -> {
+      kill_workers([bg.worker], bg.cleanups, bg.deferred)
+      run_quietly(bg.options.on_cancel)
+      fail(bg.run, bg.options, ReplyTimedOut)
+    }
+    // A timer stopped by an emit since.
+    ReplyOutOfTime(_) -> watch_background(bg)
+    OutOfTime -> {
+      kill_workers([bg.worker], bg.cleanups, bg.deferred)
+      run_quietly(bg.options.on_cancel)
+      fail(bg.run, bg.options, TimedOut)
+    }
+    Exited(process.ExitMessage(pid:, reason:)) if pid == bg.worker ->
       case reason {
         // The result was sent before the exit, so it is handled already.
-        process.Normal ->
-          watch_background(run, worker, selector, cleanups, deferred, options)
+        process.Normal -> watch_background(bg)
         _ -> {
-          run_cleanups([worker], deferred)
-          fail(run, options, Crashed(describe_exit(reason)))
+          run_cleanups([bg.worker], bg.deferred)
+          fail(bg.run, bg.options, Crashed(describe_exit(reason)))
         }
       }
     // An exit signal from anyone else is a request to stop.
     Exited(_) -> {
-      kill_workers([worker], cleanups, deferred)
-      run_quietly(options.on_cancel)
+      kill_workers([bg.worker], bg.cleanups, bg.deferred)
+      run_quietly(bg.options.on_cancel)
     }
   }
 }
+
+@external(erlang, "erlang", "unique_integer")
+fn unique() -> Int
 
 // Kill the workers, wait for each to be gone (so every cleanup it deferred
 // has arrived), then run their cleanups.
@@ -1443,7 +1700,7 @@ type Pack(event) {
     running: List(Pid),
     cleanups: Subject(#(Pid, fn() -> Nil)),
     deferred: List(#(Pid, fn() -> Nil)),
-    selector: process.Selector(Watched(event)),
+    selector: process.Selector(Watched(event, Nil)),
   )
 }
 
@@ -1466,7 +1723,7 @@ fn watch_race(
           case accept(event) {
             True -> {
               list.each(race.running, process.kill)
-              confirm(run, event)
+              let _ = confirm(run, event)
               kill_workers(race.running, race.cleanups, race.deferred)
             }
             False -> watch_race(run, race, accept, options)
@@ -1479,6 +1736,9 @@ fn watch_race(
             accept,
             options,
           )
+        // Only workers take messages.
+        Forward(_) | Emitted | ReplyOutOfTime(_) ->
+          watch_race(run, race, accept, options)
         OutOfTime -> {
           kill_workers(race.running, race.cleanups, race.deferred)
           run_quietly(options.on_cancel)
@@ -1584,11 +1844,14 @@ fn watch_gather(
   options: Options(event, BranchFailure),
 ) -> Nil {
   case gather.running {
-    [] -> confirm(run, done)
+    [] -> {
+      let _ = confirm(run, done)
+      Nil
+    }
     _ ->
       case process.selector_receive_forever(gather.selector) {
         Finished(pid, event) -> {
-          confirm(run, event)
+          let _ = confirm(run, event)
           watch_gather(run, without(gather, pid), done, options)
         }
         AddCleanup(pid, cleanup) ->
@@ -1598,11 +1861,15 @@ fn watch_gather(
             done,
             options,
           )
+        // Only workers take messages.
+        Forward(_) | Emitted | ReplyOutOfTime(_) ->
+          watch_gather(run, gather, done, options)
         OutOfTime -> {
           kill_workers(gather.running, gather.cleanups, gather.deferred)
           run_quietly(options.on_cancel)
           list.each(gather.running, fn(_) { fail(run, options, BranchTimedOut) })
-          confirm(run, done)
+          let _ = confirm(run, done)
+          Nil
         }
         Exited(process.ExitMessage(pid:, reason:)) ->
           case list.contains(gather.all, pid), reason {
