@@ -33,6 +33,10 @@ pub fn projections_guide_test() {
   let assert Ok(rows) = hive.caught_up(index, 1000)
   assert list.sort(dict.values(rows), string.compare)
     == ["match-42: 5", "match-7: 2"]
+  let assert Ok(index) = telling_the_start_apart(bees, dir)
+  let assert Ok(rows) = hive.caught_up(index, 1000)
+  assert list.sort(dict.values(rows), string.compare)
+    == ["match-42: 5", "match-7: 2"]
   hive.stop(bees)
 }
 
@@ -52,6 +56,29 @@ pub fn side_effects(bees, dir) {
           rows
         }
       }
+    },
+  )
+}
+
+pub fn telling_the_start_apart(bees, dir) {
+  hive.project_with(
+    bees,
+    ids: fn() { disk.ids(dir) },
+    init: dict.new(),
+    // On start: build the rows, no writes.
+    replay: fn(rows, id, _logged, state) {
+      dict.insert(rows, id, index_row(id, state))
+    },
+    // Once, when every log is read: one write.
+    replayed: fn(rows) {
+      write_index(dir <> "/index.txt", dict.values(rows))
+      rows
+    },
+    // Every event after that: a write when a row changes.
+    handle: fn(rows, id, _logged, state) {
+      let rows = dict.insert(rows, id, index_row(id, state))
+      write_index(dir <> "/index.txt", dict.values(rows))
+      rows
     },
   )
 }

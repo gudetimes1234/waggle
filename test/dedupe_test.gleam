@@ -270,3 +270,17 @@ pub fn logged_apply_sees_the_envelope_test() {
 
 @external(erlang, "waggle_ffi", "now_ms")
 fn now_ms() -> Int
+
+// `hive.append_with_id` takes your own event id with the hive's retries and
+// timeout: the same id twice counts once, across a restart of the hive.
+pub fn hive_append_with_id_counts_once_test() {
+  let logs = disk.logs(dir("append-with-id"))
+  let assert Ok(bees) = hive.new(logs, fn(_) { 0 }, sum) |> hive.start
+  let assert Ok(5) = hive.append_with_id(bees, "a", 5, event_id: "req-1")
+  let assert Ok(5) = hive.append_with_id(bees, "a", 5, event_id: "req-1")
+  hive.stop(bees)
+  let assert Ok(bees) = hive.new(logs, fn(_) { 0 }, sum) |> hive.start
+  let assert Ok(5) = hive.append_with_id(bees, "a", 5, event_id: "req-1")
+  let assert Ok(7) = hive.append_with_id(bees, "a", 2, event_id: "req-2")
+  hive.stop(bees)
+}

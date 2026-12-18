@@ -104,6 +104,41 @@ restarts reads every log from the start again, so if `handle` writes
 something outside the BEAM, make it safe to redo: write a whole file, not a
 line appended to one.
 
+## Telling the start apart
+
+On start, `handle` sees every old event again, so the side effect above runs
+once per old event before the projection is even caught up. `project_with`
+splits the start off: `replay` folds the events read from the logs on start,
+`replayed` runs once with the value they give, and `handle` gets every event
+after that.
+
+```gleam
+hive.project_with(
+  bees,
+  ids: fn() { disk.ids(dir) },
+  init: dict.new(),
+  // On start: build the rows, no writes.
+  replay: fn(rows, id, _logged, state) {
+    dict.insert(rows, id, index_row(id, state))
+  },
+  // Once, when every log is read: one write.
+  replayed: fn(rows) {
+    write_index(dir <> "/index.txt", dict.values(rows))
+    rows
+  },
+  // Every event after that: a write when a row changes.
+  handle: fn(rows, id, _logged, state) {
+    let rows = dict.insert(rows, id, index_row(id, state))
+    write_index(dir <> "/index.txt", dict.values(rows))
+    rows
+  },
+)
+```
+
+`replay` gets only the events in the logs of the ids `ids` listed. An id it
+left out, read whole when its run first wakes, goes to `handle`, old events
+and all.
+
 ## Lifetime
 
 The projection is linked to the process that starts it: a `handle` that

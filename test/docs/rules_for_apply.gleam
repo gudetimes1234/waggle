@@ -36,14 +36,7 @@ pub type Message {
 }
 
 pub fn repeats(matches, event: Event, message: Message) {
-  hive.append_with(
-    matches,
-    "r_2",
-    event,
-    event_id: message.id,
-    retries: 10,
-    timeout: 2000,
-  )
+  hive.append_with_id(matches, "r_2", event, event_id: message.id)
 }
 
 pub fn changing_the_event_type() {

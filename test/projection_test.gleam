@@ -245,3 +245,36 @@ fn kill_runs(bees, ids: List(String), left: Int) -> Nil {
     }
   }
 }
+
+// `project_with`: the events in the listed logs on start go to `replay`,
+// then `replayed` runs once, then every later event goes to `handle`, an
+// id the listing left out included.
+pub fn project_with_tells_the_start_apart_test() {
+  let dir = testing.temp_dir("project-with")
+  let bees = disk_hive(dir, 60_000)
+  let assert Ok(_) = hive.append(bees, "a", 1)
+  let assert Ok(_) = hive.append(bees, "a", 2)
+  let assert Ok(_) = hive.append(bees, "b", 3)
+  let assert Ok(projection) =
+    hive.project_with(
+      bees,
+      ids: fn() { Ok(["a"]) },
+      init: [],
+      replay: fn(seen, id, logged: Logged(Int), _state) {
+        [#("replay", id, logged.event), ..seen]
+      },
+      replayed: fn(seen) { [#("replayed", "", 0), ..seen] },
+      handle: fn(seen, id, logged: Logged(Int), _state) {
+        [#("handle", id, logged.event), ..seen]
+      },
+    )
+  let assert Ok(_) = hive.append(bees, "a", 4)
+  let assert Ok(seen) = hive.caught_up(projection, 2000)
+  let seen = list.reverse(seen)
+  assert list.take(seen, 3)
+    == [#("replay", "a", 1), #("replay", "a", 2), #("replayed", "", 0)]
+  // "b" was left out of the listing: its run, awake, is read whole later.
+  assert list.sort(list.drop(seen, 3), fn(x, y) { int.compare(x.2, y.2) })
+    == [#("handle", "b", 3), #("handle", "a", 4)]
+  hive.stop(bees)
+}

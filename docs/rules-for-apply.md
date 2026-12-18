@@ -65,14 +65,7 @@ starts, so this holds across crashes and restarts. When an event arrives with
 an id of its own, pass it on, and a repeat from the source is dropped too:
 
 ```gleam
-hive.append_with(
-  matches,
-  "r_2",
-  event,
-  event_id: message.id,
-  retries: 10,
-  timeout: 2000,
-)
+hive.append_with_id(matches, "r_2", event, event_id: message.id)
 ```
 
 `apply` no longer needs a `seen` set. (A log written by waggle 0.1 or 0.2
