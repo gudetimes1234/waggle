@@ -13,12 +13,13 @@ and the replayed run would then disagree with the one that crashed.
 
 Anything `apply` needs from outside goes in the event instead:
 
+<!-- not compiled -->
 ```gleam
 // Wrong: the clock is read during apply, so replay gets a different time.
-ModelSaid(answer) -> Match(..state, answer:, at: now())
+PersonDecided(same:) -> Match(..state, decided: Ok(same), decided_at: now())
 
 // Right: the time was read when the event was made, and is part of it.
-ModelSaid(answer:, at:) -> Match(..state, answer:, at:)
+PersonDecided(same:, at:) -> Match(..state, decided: Ok(same), decided_at: at)
 ```
 
 The time an event was written is already kept: every event's envelope has
@@ -29,7 +30,8 @@ replay. Start the run with `waggle.start_logged` (or `hive.new_logged`), and
 ```gleam
 pub fn apply(state: Match, logged: waggle.Logged(Event)) -> Match {
   case logged.event {
-    ModelSaid(answer) -> Match(..state, answer:, at: logged.at)
+    PersonDecided(same:) ->
+      Match(..state, decided: Ok(same), decided_at: logged.at)
     _ -> state
   }
 }

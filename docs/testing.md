@@ -59,7 +59,9 @@ let chaos =
     every: 20,
     max: 30,
   )
+
 // ... append, subscribe, read, all while the run keeps dying ...
+
 let kills = testing.stop_chaos(chaos)
 assert kills > 0
 ```

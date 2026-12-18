@@ -10,8 +10,7 @@ import waggle/process as child
 
 let assert Ok(cat) = child.new("cat", []) |> child.start
 child.send_line(cat, "hello")
-child.receive(cat, 1000)
-// -> Ok(child.Line("hello"))
+assert child.receive(cat, 1000) == Ok(child.Line("hello"))
 child.stop(cat)
 ```
 

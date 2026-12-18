@@ -71,8 +71,11 @@ once.
 `waggle.work(worker)` is the worker as `Work`, so the usual calls apply:
 
 ```gleam
-waggle.stop(waggle.work(chat))       // stop it and wait for its cleanups
-waggle.await(waggle.work(chat), 1000) // wait until it is over
+// Wait until it is over by itself, for up to a second.
+let finished = waggle.await(waggle.work(chat), 1000)
+
+// Stop it, and wait until its cleanups have run.
+waggle.stop(waggle.work(chat))
 ```
 
 `stop` reaches exactly one worker. `waggle.cancel(run)` stops every piece of

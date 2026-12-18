@@ -10,13 +10,15 @@ import gleam/dict
 import waggle/disk
 import waggle/hive
 
+// One log file per id under `dir`; each event adds to the total.
 let assert Ok(bees) =
-  hive.new(disk.logs("runs"), fn(_id) { 0 }, apply) |> hive.start
+  hive.new(disk.logs(dir), fn(_id) { 0 }, fn(total, n) { total + n })
+  |> hive.start
 
 let assert Ok(totals) =
   hive.project(
     bees,
-    ids: fn() { disk.ids("runs") },
+    ids: fn() { disk.ids(dir) },
     init: dict.new(),
     handle: fn(totals, id, _logged, state) { dict.insert(totals, id, state) },
   )
@@ -62,8 +64,7 @@ it as a flush:
 ```gleam
 let assert Ok(_) = hive.append(bees, "match-42", 5)
 let assert Ok(totals) = hive.caught_up(totals, 1000)
-dict.get(totals, "match-42")
-// -> Ok(5)
+assert dict.get(totals, "match-42") == Ok(5)
 ```
 
 It returns `Error(NoReply)` if that takes longer than `timeout`,
@@ -76,23 +77,23 @@ next time), and `Error(HiveStopped)` once the hive has stopped.
 write files, send messages or print protocol lines without any locking:
 
 ```gleam
-hive.project(bees, ids: fn() { disk.ids(runs) }, init: dict.new(), handle: fn(
-  rows,
-  concept,
-  _logged,
-  state,
-) {
-  let row = index.row(state)
-  case dict.get(rows, concept) == Ok(row) {
-    // Nothing changed for this concept: no write.
-    True -> rows
-    False -> {
-      let rows = dict.insert(rows, concept, row)
-      index.write(memory_dir, dict.values(rows))
-      rows
+hive.project(
+  bees,
+  ids: fn() { disk.ids(dir) },
+  init: dict.new(),
+  handle: fn(rows, id, _logged, state) {
+    let row = index_row(id, state)
+    case dict.get(rows, id) == Ok(row) {
+      // Nothing changed for this id: no write.
+      True -> rows
+      False -> {
+        let rows = dict.insert(rows, id, row)
+        write_index(dir <> "/index.txt", dict.values(rows))
+        rows
+      }
     }
-  }
-})
+  },
+)
 ```
 
 Don't call the hive from `handle` and wait on the projection: `handle` runs

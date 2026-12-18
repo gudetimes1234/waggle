@@ -73,8 +73,7 @@ let assert Ok(state) =
     Asked("NORTHBRIDGE SYS", "North Bridge Systems Inc"),
     5000,
   )
-state.a
-// -> "NORTHBRIDGE SYS"
+assert state.a == "NORTHBRIDGE SYS"
 ```
 
 `append_confirmed` writes the event to the log, then folds it into the state,
@@ -97,15 +96,17 @@ let work =
   waggle.background(run, fn() {
     ask_small("NORTHBRIDGE SYS", "North Bridge Systems Inc")
   })
+
+// Wait until it is over: its answer is in the state by then.
+let assert Ok(Nil) = waggle.await(work, 5000)
 ```
 
 `ask_small` stands in for your model client, and it returns an `Event`. While
 it works, the run keeps answering `snapshot`. If it crashes, only its own
 process dies, and nothing is appended.
 
-`background` returns a `Work`. `waggle.await(work, 5000)` waits until it is
-over (its answer is in the state by then), and `waggle.stop(work)` stops it
-and waits for its cleanups.
+`background` returns a `Work`: `waggle.await(work, timeout)` waits until it
+is over, and `waggle.stop(work)` stops it and waits for its cleanups.
 
 ## Two models at once
 
@@ -168,8 +169,7 @@ let assert Ok(run) = hive.wake(matches, "r_2")
 process.kill(waggle.pid(run))
 
 // The supervisor has started r_2 again, and it replayed its log.
-hive.get(matches, "r_2") == Ok(before)
-// -> True
+assert hive.get(matches, "r_2") == Ok(before)
 ```
 
 `hive.append` returns once the event is in the log and the state, and gives
@@ -209,7 +209,8 @@ across crashes and idle stops, because the hive keeps it and hands it to each
 new run for the id:
 
 ```gleam
-let assert Ok(#(n, state, updates)) = hive.subscribe(matches, "r_2")
+let assert Ok(#(_n, state, updates)) = hive.subscribe(matches, "r_2")
+show(state)
 case process.receive(updates, 5000) {
   // One new event, and the state after it.
   Ok(waggle.Applied(state:, ..)) -> show(state)
@@ -248,7 +249,7 @@ waggle.background_with(
     |> waggle.on_cancel(fn() { remove_temp_folder() })
     |> waggle.on_failure(fn(failure) {
       case failure {
-        waggle.TimedOut -> ModelFailed("timed out")
+        waggle.TimedOut | waggle.ReplyTimedOut -> ModelFailed("timed out")
         waggle.Crashed(reason) -> ModelFailed(reason)
       }
     }),
@@ -256,7 +257,8 @@ waggle.background_with(
 ```
 
 Each kind has its own failure type, so `on_failure` handles only what can
-happen to it: `BackgroundFailure` (`TimedOut`, `Crashed`), `RaceFailure`
+happen to it: `BackgroundFailure` (`TimedOut`, `Crashed`, and
+`ReplyTimedOut`, which only a [worker](workers.html) can hit), `RaceFailure`
 (`RaceTimedOut`, `NoneAccepted`) and, for each branch of a gather,
 `BranchFailure` (`BranchTimedOut`, `BranchCrashed`).
 
@@ -292,5 +294,16 @@ the file for one.
 ## Where next
 
 - [Rules for apply](rules-for-apply.html): what `apply` may and may not do.
+- [Projections](projections.html): one value, such as an index or a table of
+  totals, kept up to date from every run in a hive.
+- [Workers](workers.html): work that takes messages and emits events as it
+  goes, such as a chat that stays open across turns.
+- [Running commands](running-commands.html) and
+  [long-lived programs](long-lived-programs.html): CLIs run once or kept open.
+- [Serving lines over stdin and stdout](serving-lines.html): the daemon
+  around it all.
 - [Coming from LangGraph](coming-from-langgraph.html): each LangGraph feature
   and its waggle version.
+
+The `examples/todo_daemon` folder of the source repository puts most of
+these together in one small daemon you can run and drive by hand.

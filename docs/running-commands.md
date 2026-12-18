@@ -17,7 +17,7 @@ let result =
 
 case result {
   Ok(command.Output(exit_code: 0, stdout:, ..)) -> parse(stdout)
-  Ok(command.Output(exit_code:, stderr:, ..)) -> Error(stderr)
+  Ok(command.Output(stderr:, ..)) -> Error(stderr)
   Error(error) -> Error(command.describe_error(error))
 }
 ```
@@ -78,8 +78,8 @@ own, so a child whose parent has already exited (and so is no longer in the
 tree) still goes. That happens:
 
 - when `timeout` runs out;
-- when `background_with` or `race_with` work that is running the command is
-  cancelled, times out, or loses its race: `run` registers the kill with
+- when the waggle work running the command (`background`, `race`, `gather`
+  or a worker) is stopped, times out, or loses its race: `run` registers the kill with
   `waggle.defer_cleanup`, so it is done before the work's cleanups finish;
 - when the process that called `run` dies for any other reason, such as a
   hive run restarted after a crash or a test killing it.
@@ -121,7 +121,7 @@ lasts exactly as long as the work:
 ```gleam
 waggle.background_with(run, fn() {
   let assert Ok(dir) = command.temp_dir()
-  let assert Ok(Nil) = simplifile.write(dir <> "/turn.txt", turn)
+  let assert Ok(Nil) = write_file(dir <> "/turn.txt", turn)
   let result =
     command.new("claude", ["-p"])
     |> command.cwd(dir)
@@ -130,6 +130,9 @@ waggle.background_with(run, fn() {
   JudgeAnswered(result)
 }, options)
 ```
+
+(`write_file` stands in for `simplifile.write` or whatever writes your
+files.)
 
 In a process that lives on, such as a server's main loop, use
 `with_temp_dir`, which removes the folder as soon as the function returns or

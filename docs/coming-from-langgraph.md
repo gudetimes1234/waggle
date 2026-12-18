@@ -53,7 +53,9 @@ pub fn apply(state: Match, event: Event) -> Match {
     Asked(a:, b:) -> Match(..state, a:, b:)
     ModelSaid(model:, same:, p:) ->
       Match(..state, answers: [#(model, same, p), ..state.answers])
-    // ...
+    ModelFailed(_) -> Match(..state, failures: state.failures + 1)
+    AllAnswered -> state
+    PersonDecided(same:) -> Match(..state, decided: Ok(same))
   }
 }
 ```
@@ -120,12 +122,13 @@ graph.invoke(None, fork_config)
 waggle works the past states out from the events:
 
 ```gleam
-waggle.state_at(log, init("r_2"), apply, 2)  // Ok(the state after event 2)
-waggle.history(log, init("r_2"), apply)      // Ok(the state after each one)
+// The state after event 2, and the state before any event and after each.
+let assert Ok(after_two) = waggle.state_at(log, init("r_2"), apply, 2)
+let assert Ok(states) = waggle.history(log, init("r_2"), apply)
 
 // Each event with the state after it, from any list of events.
 let assert Ok(events) = hive.events(matches, "r_2")
-waggle.steps(events, init("r_2"), apply)
+let steps = waggle.steps(events, init("r_2"), apply)
 
 // Copy the first 2 events into a new log, and carry on from there.
 let assert Ok(other) = waggle.start_log()
@@ -147,7 +150,7 @@ for update in graph.stream(inputs, config, stream_mode="updates"):
 // The state after event n, then Applied(logged:, state:) for each event
 // after it, in order; logged.n is its place in the log.
 let assert Ok(#(n, state, updates)) = hive.subscribe(matches, "r_2")
-process.receive(updates, 5000)
+let next = process.receive(updates, 5000)
 ```
 
 The hive keeps the subscription, so it carries on when the run crashes and
