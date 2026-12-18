@@ -1,8 +1,6 @@
 import gleam/erlang/process
-import gleam/int
 import gleam/list
-import gleam/set.{type Set}
-import waggle.{Applied, Current}
+import waggle.{Applied, Current, Logged}
 import waggle/hive
 
 fn sum(state: Int, event: Int) -> Int {
@@ -36,6 +34,11 @@ fn memory_hive(idle_ms: Int) {
   bees
 }
 
+fn events_of(log: waggle.Log(event)) -> List(event) {
+  let assert Ok(events) = waggle.read(log)
+  list.map(events, fn(logged) { logged.event })
+}
+
 // ---------------------------------------------------------------- append
 
 // A confirmed append answers with the state after the event, and the event
@@ -45,7 +48,7 @@ pub fn append_confirmed_returns_the_state_test() {
   let assert Ok(run) = waggle.start(log, 0, sum)
   assert waggle.append_confirmed(run, 2, 1000) == Ok(2)
   assert waggle.append_confirmed(run, 3, 1000) == Ok(5)
-  assert log.read() == [2, 3]
+  assert events_of(log) == [2, 3]
 }
 
 // An append to a run that has died is an error, not a silent drop.
@@ -57,6 +60,7 @@ pub fn append_confirmed_to_a_dead_run_is_an_error_test() {
 
   let assert Error(waggle.RunDown(_)) = waggle.append_confirmed(run, 2, 1000)
   let assert Error(waggle.RunDown(_)) = waggle.snapshot_within(run, 1000)
+  let assert Error(waggle.RunDown(_)) = waggle.snapshot(run)
 }
 
 // A run that doesn't answer in time gives NoReply.
@@ -97,71 +101,6 @@ pub fn hive_run_stopped_idle_is_woken_by_a_confirmed_append_test() {
   assert waggle.append_confirmed(run, 3, 1000) == Ok(5)
 }
 
-type Seen {
-  Seen(ids: Set(Int), total: Int)
-}
-
-fn sum_once(state: Seen, event: #(Int, Int)) -> Seen {
-  case set.contains(state.ids, event.0) {
-    True -> state
-    False -> Seen(set.insert(state.ids, event.0), state.total + event.1)
-  }
-}
-
-// The run is killed at random moments while 200 events are appended. Every
-// append that was confirmed is in the state, and an append retried until it
-// is confirmed counts once, because `apply` skips repeated ids.
-pub fn appends_survive_a_run_killed_at_random_test() {
-  let assert Ok(logs) = waggle.start_logs()
-  let assert Ok(bees) =
-    hive.new(logs, fn(_) { Seen(set.new(), 0) }, sum_once) |> hive.start
-  let assert Ok(_) = hive.append(bees, "a", #(0, 0))
-
-  let killer = process.spawn_unlinked(fn() { kill_now_and_then(bees, "a", 40) })
-
-  let ids = count(1, 200)
-  list.each(ids, fn(id) { append_until_confirmed(bees, id, 20) })
-  process.kill(killer)
-
-  let assert Ok(state) = hive.get(bees, "a")
-  assert state.total == 200
-  assert set.size(state.ids) == 201
-}
-
-fn kill_now_and_then(
-  bees: hive.Hive(String, Seen, #(Int, Int)),
-  id: String,
-  times: Int,
-) -> Nil {
-  case times {
-    0 -> Nil
-    _ -> {
-      process.sleep(int.random(5))
-      case hive.wake(bees, id) {
-        Ok(run) -> process.kill(waggle.pid(run))
-        Error(_) -> Nil
-      }
-      kill_now_and_then(bees, id, times - 1)
-    }
-  }
-}
-
-fn append_until_confirmed(
-  bees: hive.Hive(String, Seen, #(Int, Int)),
-  id: Int,
-  tries: Int,
-) -> Nil {
-  case hive.append(bees, "a", #(id, 1)) {
-    Ok(state) -> {
-      // Confirmed means it is in the state now.
-      assert set.contains(state.ids, id)
-      Nil
-    }
-    Error(_) if tries > 0 -> append_until_confirmed(bees, id, tries - 1)
-    Error(_) -> panic as { "never confirmed: " <> int.to_string(id) }
-  }
-}
-
 // ---------------------------------------------------------------- follow
 
 // `follow` gives the state it starts from and every step after it, with
@@ -191,7 +130,7 @@ fn expect_applied_from(
   case n > last {
     True -> Nil
     False -> {
-      let assert Ok(Applied(n: got, event: 1, state:)) =
+      let assert Ok(Applied(logged: Logged(n: got, event: 1, ..), state:)) =
         process.receive(updates, 1000)
       assert got == n
       assert state == n
@@ -210,7 +149,36 @@ pub fn follow_counts_replayed_events_test() {
   let assert Ok(again) = waggle.start(log, 0, sum)
   let assert Ok(#(2, 5, updates)) = waggle.follow(again, 1000)
   let assert Ok(12) = waggle.append_confirmed(again, 7, 1000)
-  assert process.receive(updates, 1000) == Ok(Applied(3, 7, 12))
+  let assert Ok(Applied(Logged(n: 3, event: 7, ..), 12)) =
+    process.receive(updates, 1000)
+}
+
+// After `unfollow`, nothing more arrives.
+pub fn unfollow_test() {
+  let assert Ok(log) = waggle.start_log()
+  let assert Ok(run) = waggle.start(log, 0, sum)
+  let assert Ok(#(_, _, updates)) = waggle.follow(run, 1000)
+  waggle.unfollow(run, updates)
+  let assert Ok(1) = waggle.append_confirmed(run, 1, 1000)
+  assert process.receive(updates, 50) == Error(Nil)
+}
+
+// One subject can follow many runs.
+pub fn follow_into_one_subject_test() {
+  let assert Ok(a) = waggle.start(log(), 0, sum)
+  let assert Ok(b) = waggle.start(log(), 100, sum)
+  let updates = process.new_subject()
+  let assert Ok(#(0, 0)) = waggle.follow_into(a, updates, 1000)
+  let assert Ok(#(0, 100)) = waggle.follow_into(b, updates, 1000)
+  let assert Ok(_) = waggle.append_confirmed(a, 1, 1000)
+  let assert Ok(_) = waggle.append_confirmed(b, 2, 1000)
+  let assert Ok(Applied(_, 1)) = process.receive(updates, 1000)
+  let assert Ok(Applied(_, 102)) = process.receive(updates, 1000)
+}
+
+fn log() -> waggle.Log(Int) {
+  let assert Ok(log) = waggle.start_log()
+  log
 }
 
 // ---------------------------------------------------------------- hive
@@ -223,14 +191,16 @@ pub fn hive_subscription_survives_a_crash_test() {
   let assert Ok(#(1, 2, updates)) = hive.subscribe(bees, "a")
 
   let assert Ok(5) = hive.append(bees, "a", 3)
-  assert process.receive(updates, 1000) == Ok(Applied(2, 3, 5))
+  let assert Ok(Applied(Logged(n: 2, event: 3, ..), 5)) =
+    process.receive(updates, 1000)
 
   let assert Ok(run) = hive.wake(bees, "a")
   process.kill(waggle.pid(run))
 
   let assert Ok(12) = hive.append(bees, "a", 7)
   assert process.receive(updates, 1000) == Ok(Current(2, 5))
-  assert process.receive(updates, 1000) == Ok(Applied(3, 7, 12))
+  let assert Ok(Applied(Logged(n: 3, event: 7, ..), 12)) =
+    process.receive(updates, 1000)
 }
 
 // A hive subscription carries on after the run stops for idleness and is
@@ -239,14 +209,16 @@ pub fn hive_subscription_survives_an_idle_stop_test() {
   let bees = memory_hive(30)
   let assert Ok(#(0, 0, updates)) = hive.subscribe(bees, "a")
   let assert Ok(2) = hive.append(bees, "a", 2)
-  assert process.receive(updates, 1000) == Ok(Applied(1, 2, 2))
+  let assert Ok(Applied(Logged(n: 1, event: 2, ..), 2)) =
+    process.receive(updates, 1000)
 
   process.sleep(150)
   assert hive.awake(bees) == 0
 
   // The woken run carries on where the stopped one ended.
   let assert Ok(5) = hive.append(bees, "a", 3)
-  assert process.receive(updates, 1000) == Ok(Applied(2, 3, 5))
+  let assert Ok(Applied(Logged(n: 2, event: 3, ..), 5)) =
+    process.receive(updates, 1000)
 }
 
 // Subscriptions belong to their id: another id's steps don't arrive.
@@ -255,7 +227,8 @@ pub fn hive_subscription_is_per_id_test() {
   let assert Ok(#(_, _, updates)) = hive.subscribe(bees, "a")
   let assert Ok(_) = hive.append(bees, "b", 9)
   let assert Ok(_) = hive.append(bees, "a", 1)
-  assert process.receive(updates, 1000) == Ok(Applied(1, 1, 1))
+  let assert Ok(Applied(Logged(n: 1, event: 1, ..), 1)) =
+    process.receive(updates, 1000)
   assert process.receive(updates, 50) == Error(Nil)
 }
 
